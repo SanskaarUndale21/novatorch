@@ -1,5 +1,5 @@
-"""
-TitanCore Real-Time GPU Dashboard
+﻿"""
+novatorch Real-Time GPU Dashboard
 
 FastAPI + WebSocket server that streams live GPU metrics and
 training stats to a React frontend.
@@ -22,10 +22,10 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
 
-# Try to import TitanCore and NVML for real metrics
+# Try to import novatorch and NVML for real metrics
 try:
     sys.path.insert(0, str(Path(__file__).parent.parent))
-    import titancore as tc
+    import novatorch as tc
     _HAS_TC = True
 except ImportError:
     _HAS_TC = False
@@ -37,7 +37,7 @@ try:
 except ImportError:
     _HAS_NVML = False
 
-app = FastAPI(title="TitanCore Dashboard", version="0.1.0")
+app = FastAPI(title="novatorch Dashboard", version="0.1.0")
 
 # -----------------------------------------------------------------------
 # Connected WebSocket clients
@@ -251,7 +251,7 @@ INLINE_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TitanCore Dashboard</title>
+<title>novatorch Dashboard</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -290,7 +290,7 @@ INLINE_HTML = """<!DOCTYPE html>
 <body>
 <div class="header">
   <span class="status-dot" id="status-dot"></span>
-  <h1>TitanCore Dashboard</h1>
+  <h1>novatorch Dashboard</h1>
   <span class="badge" id="connection-badge">Connecting...</span>
   <span class="badge" style="background:#1a365d;color:#63b3ed" id="step-badge">Step 0</span>
 </div>
@@ -468,13 +468,13 @@ ws.onmessage = (ev) => {
 
 if __name__ == "__main__":
     import argparse
-    p = argparse.ArgumentParser(description="TitanCore Dashboard Server")
+    p = argparse.ArgumentParser(description="novatorch Dashboard Server")
     p.add_argument("--host",   default="0.0.0.0",  help="Host to bind to")
     p.add_argument("--port",   default=8000, type=int, help="Port number")
     p.add_argument("--reload", action="store_true",   help="Auto-reload on code change")
     args = p.parse_args()
 
-    print(f"\nTitanCore Dashboard running at http://localhost:{args.port}")
+    print(f"\nnovatorch Dashboard running at http://localhost:{args.port}")
     print("Press Ctrl+C to stop\n")
 
     uvicorn.run(

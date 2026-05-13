@@ -1,10 +1,10 @@
-#pragma once
+﻿#pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <float.h>
 #include <cmath>
 
-namespace titancore {
+namespace novatorch {
 namespace kernels {
 
 using ::max;
@@ -271,4 +271,4 @@ __global__ void batchnorm_inf_kernel(
 }
 
 } // namespace kernels
-} // namespace titancore
+} // namespace novatorch

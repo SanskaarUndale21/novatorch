@@ -1,6 +1,6 @@
-"""
-TitanCore Benchmark Suite
-Compares TitanCore vs PyTorch on key ops.
+﻿"""
+novatorch Benchmark Suite
+Compares novatorch vs PyTorch on key ops.
 
 Usage:
     python examples/benchmark.py
@@ -10,15 +10,15 @@ sys.path.insert(0, ".")
 
 import numpy as np
 
-def bench_titancore():
-    """Benchmark TitanCore tensor ops."""
-    import titancore as tc
+def bench_novatorch():
+    """Benchmark novatorch tensor ops."""
+    import novatorch as tc
 
     results = {}
     WARMUP  = 5
     RUNS    = 20
 
-    print("Benchmarking TitanCore...")
+    print("Benchmarking novatorch...")
 
     # MatMul 1024x1024
     M, N, K = 1024, 1024, 1024
@@ -135,9 +135,9 @@ def bench_pytorch():
 
 def print_comparison(tc_res, pt_res):
     print("\n" + "=" * 70)
-    print("Benchmark Results: TitanCore vs PyTorch")
+    print("Benchmark Results: novatorch vs PyTorch")
     print("=" * 70)
-    print(f"{'Operation':<35} {'TitanCore':>12} {'PyTorch':>12} {'Speedup':>10}")
+    print(f"{'Operation':<35} {'novatorch':>12} {'PyTorch':>12} {'Speedup':>10}")
     print("-" * 70)
 
     for key in tc_res:
@@ -154,13 +154,13 @@ def print_comparison(tc_res, pt_res):
 
 
 if __name__ == "__main__":
-    print("TitanCore Benchmark Suite")
+    print("novatorch Benchmark Suite")
     print("-" * 40)
 
     try:
-        tc_results = bench_titancore()
+        tc_results = bench_novatorch()
     except Exception as e:
-        print(f"TitanCore benchmark failed: {e}")
+        print(f"novatorch benchmark failed: {e}")
         tc_results = {}
 
     pt_results = bench_pytorch()
@@ -168,5 +168,5 @@ if __name__ == "__main__":
     if tc_results:
         print_comparison(tc_results, pt_results)
     else:
-        print("\nBuild TitanCore first to run benchmarks.")
+        print("\nBuild novatorch first to run benchmarks.")
         print("See README.md for build instructions.")

@@ -1,9 +1,9 @@
-"""Python-level profiler wrapper with context manager and reporting utilities."""
+﻿"""Python-level profiler wrapper with context manager and reporting utilities."""
 import contextlib
 import json
 
 try:
-    from . import _titancore_C as _C
+    from . import _novatorch_C as _C
 
     def get_profiler():
         """Return the global Profiler singleton."""

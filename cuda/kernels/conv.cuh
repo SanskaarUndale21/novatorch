@@ -1,8 +1,8 @@
-#pragma once
+﻿#pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
-namespace titancore {
+namespace novatorch {
 namespace kernels {
 
 // ---------------------------------------------------------------
@@ -296,4 +296,4 @@ inline void launch_conv2d(
 }
 
 } // namespace kernels
-} // namespace titancore
+} // namespace novatorch

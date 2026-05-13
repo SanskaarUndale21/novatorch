@@ -1,10 +1,10 @@
-#pragma once
+﻿#pragma once
 #include "attention.h"
 #include "../nn/layers/embedding.h"
 #include "../nn/layers/normalization.h"
 #include "../nn/layers/linear.h"
 
-namespace titancore {
+namespace novatorch {
 namespace transformer {
 
 // ---------------------------------------------------------------
@@ -130,4 +130,4 @@ private:
 };
 
 } // namespace transformer
-} // namespace titancore
+} // namespace novatorch

@@ -1,5 +1,5 @@
-"""
-Train a CNN on MNIST using TitanCore.
+﻿"""
+Train a CNN on MNIST using novatorch.
 
 Usage:
     python examples/mnist_cnn.py
@@ -12,8 +12,8 @@ sys.path.insert(0, ".")
 import time
 import numpy as np
 
-import titancore as tc
-from titancore.data import DataLoader, MNISTDataset
+import novatorch as tc
+from novatorch.data import DataLoader, MNISTDataset
 
 # -----------------------------------------------------------------------
 # Model definition
@@ -21,8 +21,8 @@ from titancore.data import DataLoader, MNISTDataset
 class CNN(tc.Module):
     def __init__(self):
         super().__init__()
-        self.conv1  = self.register_module("conv1",  __import__('titancore._titancore_C', fromlist=['Conv2d']).Conv2d(1, 32, 3, padding=1))
-        self.conv2  = self.register_module("conv2",  __import__('titancore._titancore_C', fromlist=['Conv2d']).Conv2d(32, 64, 3, padding=1))
+        self.conv1  = self.register_module("conv1",  __import__('novatorch._novatorch_C', fromlist=['Conv2d']).Conv2d(1, 32, 3, padding=1))
+        self.conv2  = self.register_module("conv2",  __import__('novatorch._novatorch_C', fromlist=['Conv2d']).Conv2d(32, 64, 3, padding=1))
         self.pool   = tc.MaxPool2d(2)
         self.fc1    = tc.Linear(64 * 14 * 14, 128)
         self.fc2    = tc.Linear(128, 10)
@@ -41,7 +41,7 @@ class CNN(tc.Module):
 
 def train():
     print("=" * 60)
-    print("TitanCore MNIST CNN Training")
+    print("novatorch MNIST CNN Training")
     print("=" * 60)
 
     # Check CUDA
@@ -66,7 +66,7 @@ def train():
     except Exception as e:
         print(f"MNIST download failed: {e}")
         print("Using random synthetic data instead")
-        from titancore.data import RandomDataset
+        from novatorch.data import RandomDataset
         train_ds = RandomDataset(5000, (1, 28, 28), 10)
         test_ds  = RandomDataset(1000, (1, 28, 28), 10)
 

@@ -1,11 +1,11 @@
-#pragma once
+﻿#pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cmath>
 #include <curand_kernel.h>
 
-namespace titancore {
+namespace novatorch {
 namespace kernels {
 
 // ---------------------------------------------------------------
@@ -268,4 +268,4 @@ static __global__ void dropout_kernel(float* out, const float* in, float* mask,
 }
 
 } // namespace kernels
-} // namespace titancore
+} // namespace novatorch

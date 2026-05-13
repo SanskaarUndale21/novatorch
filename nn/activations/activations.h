@@ -1,9 +1,9 @@
-#pragma once
+﻿#pragma once
 #include "../module.h"
 #include "../../cuda/kernels/elementwise.cuh"
 #include "../../cuda/kernels/reduction.cuh"
 
-namespace titancore {
+namespace novatorch {
 namespace nn {
 
 // ---------------------------------------------------------------
@@ -205,4 +205,4 @@ private:
 };
 
 } // namespace nn
-} // namespace titancore
+} // namespace novatorch

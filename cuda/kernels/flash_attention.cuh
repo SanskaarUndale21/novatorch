@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 /*
  * FlashAttention-2 style kernel implementation.
  * Reference: Dao et al. 2022/2023 - tiled computation in SRAM.
@@ -16,7 +16,7 @@
 #include <float.h>
 #include <math.h>
 
-namespace titancore {
+namespace novatorch {
 namespace kernels {
 
 // ---------------------------------------------------------------
@@ -327,4 +327,4 @@ inline void launch_flash_attention_fp16(
 }
 
 } // namespace kernels
-} // namespace titancore
+} // namespace novatorch

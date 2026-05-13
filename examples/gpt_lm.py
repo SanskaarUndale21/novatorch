@@ -1,5 +1,5 @@
-"""
-Train a tiny GPT language model using TitanCore.
+﻿"""
+Train a tiny GPT language model using novatorch.
 
 Trains on a simple synthetic character-level dataset.
 Demonstrates: transformer, flash attention, AdamW, cosine LR schedule.
@@ -11,9 +11,9 @@ import sys, time, math
 sys.path.insert(0, ".")
 
 import numpy as np
-import titancore as tc
-from titancore import GPT, GPTConfig
-from titancore.optim.schedulers import LinearWarmupCosineDecay
+import novatorch as tc
+from novatorch import GPT, GPTConfig
+from novatorch.optim.schedulers import LinearWarmupCosineDecay
 
 
 def make_batch(text_ids: np.ndarray, block_size: int, batch_size: int,
@@ -35,7 +35,7 @@ def make_batch(text_ids: np.ndarray, block_size: int, batch_size: int,
 
 def main():
     print("=" * 60)
-    print("TitanCore - Tiny GPT Language Model Training")
+    print("novatorch - Tiny GPT Language Model Training")
     print("=" * 60)
 
     device_str = "cuda" if tc.cuda_available() else "cpu"

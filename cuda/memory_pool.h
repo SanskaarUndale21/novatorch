@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <map>
@@ -8,7 +8,7 @@
 #include <memory>
 #include "../core/device.h"
 
-namespace titancore {
+namespace novatorch {
 namespace cuda {
 
 // Single block of GPU memory
@@ -198,4 +198,4 @@ private:
 };
 
 } // namespace cuda
-} // namespace titancore
+} // namespace novatorch

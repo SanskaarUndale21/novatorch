@@ -1,11 +1,11 @@
-#include "engine.h"
+﻿#include "engine.h"
 #include "node.h"
 #include <queue>
 #include <unordered_map>
 #include <stdexcept>
 #include <iostream>
 
-namespace titancore {
+namespace novatorch {
 namespace autograd {
 
 uint64_t AutogradNode::next_seq_nr_ = 0;
@@ -154,4 +154,4 @@ void Engine::run_backward(
 }
 
 } // namespace autograd
-} // namespace titancore
+} // namespace novatorch

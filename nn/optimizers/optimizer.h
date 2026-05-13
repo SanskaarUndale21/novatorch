@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <vector>
 #include <functional>
 #include <unordered_map>
@@ -10,7 +10,7 @@
 #include "../../core/tensor.h"
 #include "../module.h"
 
-namespace titancore {
+namespace novatorch {
 namespace nn {
 namespace optim {
 
@@ -373,4 +373,4 @@ inline void clip_grad_norm(std::vector<std::reference_wrapper<Tensor>>& params,
 
 } // namespace optim
 } // namespace nn
-} // namespace titancore
+} // namespace novatorch

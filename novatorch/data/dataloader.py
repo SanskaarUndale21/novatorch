@@ -1,4 +1,4 @@
-"""
+﻿"""
 DataLoader with async prefetching, shuffling, and GPU pin-memory.
 """
 import numpy as np
@@ -7,7 +7,7 @@ import queue
 from typing import Iterator, Optional, List, Tuple, Union
 
 try:
-    import titancore._titancore_C as _C
+    import novatorch._novatorch_C as _C
     _HAS_CUDA = True
 except ImportError:
     _HAS_CUDA = False

@@ -1,11 +1,11 @@
-#pragma once
+﻿#pragma once
 #include "node.h"
 #include "../core/tensor.h"
 #include "../cuda/kernels/elementwise.cuh"
 #include "../cuda/kernels/reduction.cuh"
 #include "../cuda/kernels/matmul.cuh"
 
-namespace titancore {
+namespace novatorch {
 
 // Op structs at namespace scope so they can be used as __global__ template args
 struct MaskMulOp {
@@ -439,4 +439,4 @@ public:
 };
 
 } // namespace autograd
-} // namespace titancore
+} // namespace novatorch

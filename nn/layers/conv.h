@@ -1,9 +1,9 @@
-#pragma once
+﻿#pragma once
 #include "../module.h"
 #include "../../cuda/kernels/conv.cuh"
 #include <cmath>
 
-namespace titancore {
+namespace novatorch {
 namespace nn {
 
 // ---------------------------------------------------------------
@@ -250,4 +250,4 @@ private:
 };
 
 } // namespace nn
-} // namespace titancore
+} // namespace novatorch

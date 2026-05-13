@@ -1,5 +1,5 @@
-/**
- * C++ unit tests for TitanCore tensor engine.
+﻿/**
+ * C++ unit tests for novatorch tensor engine.
  * Build: cmake --build build --target test_tensor
  * Run:   ./build/test_tensor
  */
@@ -13,7 +13,7 @@
 #include "../core/device.h"
 #include "../cuda/memory_pool.h"
 
-using namespace titancore;
+using namespace novatorch;
 
 // -----------------------------------------------------------------------
 // Simple test framework
@@ -208,7 +208,7 @@ void test_memory_pool_reuse() {
 int main() {
     std::cout << "\n";
     std::cout << "========================================\n";
-    std::cout << "TitanCore C++ Unit Tests\n";
+    std::cout << "novatorch C++ Unit Tests\n";
     std::cout << "========================================\n";
 
     // Check CUDA

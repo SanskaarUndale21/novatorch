@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -11,7 +11,7 @@
 #include "../core/device.h"
 #include "../cuda/streams.h"
 
-namespace titancore {
+namespace novatorch {
 namespace profiler {
 
 // ---------------------------------------------------------------
@@ -138,7 +138,7 @@ public:
     void print_report() const {
         std::lock_guard<std::mutex> lk(mu_);
         std::cout << "\n" << std::string(70, '=') << "\n";
-        std::cout << "TitanCore Profiler Report\n";
+        std::cout << "novatorch Profiler Report\n";
         std::cout << std::string(70, '=') << "\n";
         std::cout << std::setw(30) << std::left  << "Kernel"
                   << std::setw(10) << std::right << "Calls"
@@ -251,4 +251,4 @@ private:
 #define TITAN_PROFILE_BW(name, in_b, out_b) ProfileScope _profile_scope_(name, in_b, out_b)
 
 } // namespace profiler
-} // namespace titancore
+} // namespace novatorch

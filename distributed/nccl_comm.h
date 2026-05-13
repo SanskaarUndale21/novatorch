@@ -1,7 +1,7 @@
-#pragma once
+﻿#pragma once
 /*
  * Multi-GPU distributed training via NCCL.
- * Requires NCCL to be installed and TITANCORE_NCCL defined.
+ * Requires NCCL to be installed and novatorch_NCCL defined.
  */
 #include <vector>
 #include <memory>
@@ -10,7 +10,7 @@
 #include "../core/tensor.h"
 #include "../core/device.h"
 
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
 #include <nccl.h>
 
 #define NCCL_CHECK(call)                                                        \
@@ -23,7 +23,7 @@
 
 #endif
 
-namespace titancore {
+namespace novatorch {
 namespace distributed {
 
 struct DistConfig {
@@ -40,7 +40,7 @@ public:
     ProcessGroup(int world_size, int rank, int device_id)
         : world_size_(world_size), rank_(rank), device_id_(device_id)
     {
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
         CUDA_CHECK(cudaSetDevice(device_id));
 
         // Generate unique ID on rank 0, broadcast to all
@@ -58,7 +58,7 @@ public:
     }
 
     ~ProcessGroup() {
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
         if (comm_) ncclCommDestroy(comm_);
 #endif
     }
@@ -66,7 +66,7 @@ public:
     // All-reduce: sum gradients across all GPUs
     void all_reduce(Tensor& tensor, const std::string& op = "sum",
                     cudaStream_t stream = 0) {
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
         CUDA_CHECK(cudaSetDevice(device_id_));
         size_t count = tensor.numel();
         ncclDataType_t dtype = ncclFloat;
@@ -85,7 +85,7 @@ public:
 
     // Broadcast: send tensor from root to all GPUs
     void broadcast(Tensor& tensor, int root = 0, cudaStream_t stream = 0) {
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
         CUDA_CHECK(cudaSetDevice(device_id_));
         NCCL_CHECK(ncclBcast(
             tensor.data_ptr(), tensor.numel(), ncclFloat,
@@ -95,7 +95,7 @@ public:
 
     // All-gather: gather tensors from all GPUs
     Tensor all_gather(const Tensor& local, cudaStream_t stream = 0) {
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
         auto out = Tensor::empty({world_size_ * local.numel()},
                                   local.dtype(), local.device());
         NCCL_CHECK(ncclAllGather(
@@ -109,7 +109,7 @@ public:
 
     // Reduce-scatter
     Tensor reduce_scatter(const Tensor& input, cudaStream_t stream = 0) {
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
         int64_t out_n = input.numel() / world_size_;
         auto out = Tensor::empty({out_n}, input.dtype(), input.device());
         NCCL_CHECK(ncclReduceScatter(
@@ -123,7 +123,7 @@ public:
 
     // Synchronize all GPUs
     void barrier() {
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
         // Use an all-reduce of a dummy tensor as barrier
         auto dummy = Tensor::zeros({1}, DType::Float32, Device::cuda(device_id_));
         all_reduce(dummy);
@@ -137,7 +137,7 @@ public:
 
 private:
     int world_size_, rank_, device_id_;
-#ifdef TITANCORE_NCCL
+#ifdef novatorch_NCCL
     ncclUniqueId id_{};
     ncclComm_t   comm_ = nullptr;
 #endif
@@ -214,4 +214,4 @@ private:
 };
 
 } // namespace distributed
-} // namespace titancore
+} // namespace novatorch

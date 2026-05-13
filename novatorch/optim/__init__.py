@@ -1,7 +1,7 @@
-"""titancore.optim - Optimizer and scheduler API"""
+﻿"""novatorch.optim - Optimizer and scheduler API"""
 
 try:
-    from .._titancore_C import Optimizer, SGD, Adam, AdamW
+    from .._novatorch_C import Optimizer, SGD, Adam, AdamW
 except ImportError:
     pass
 

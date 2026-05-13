@@ -1,10 +1,10 @@
-#pragma once
+﻿#pragma once
 #include <cuda_runtime.h>
 #include <vector>
 #include <mutex>
 #include "../core/device.h"
 
-namespace titancore {
+namespace novatorch {
 namespace cuda {
 
 // RAII wrapper for a CUDA stream
@@ -127,4 +127,4 @@ private:
 };
 
 } // namespace cuda
-} // namespace titancore
+} // namespace novatorch

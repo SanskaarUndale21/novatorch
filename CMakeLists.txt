@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
-project(TitanCore LANGUAGES CXX CUDA)
+﻿cmake_minimum_required(VERSION 3.20)
+project(novatorch LANGUAGES CXX CUDA)
 
 # -----------------------------------------------------------------------
 # Standards
@@ -47,7 +47,7 @@ endif()
 find_library(NCCL_LIB nccl HINTS ${CUDAToolkit_LIBRARY_DIR} PATH_SUFFIXES lib64 lib)
 if(NCCL_LIB)
     message(STATUS "NCCL found: ${NCCL_LIB}")
-    add_compile_definitions(TITANCORE_NCCL)
+    add_compile_definitions(novatorch_NCCL)
 endif()
 
 # -----------------------------------------------------------------------
@@ -77,19 +77,19 @@ endif()
 # -----------------------------------------------------------------------
 # Core CUDA library
 # -----------------------------------------------------------------------
-set(TITANCORE_CUDA_SOURCES
+set(novatorch_cuda_SOURCES
     core/tensor.cu
     autograd/engine.cpp
 )
 
-add_library(titancore_cuda STATIC ${TITANCORE_CUDA_SOURCES})
+add_library(novatorch_cuda STATIC ${novatorch_cuda_SOURCES})
 
-target_include_directories(titancore_cuda PUBLIC
+target_include_directories(novatorch_cuda PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CUDAToolkit_INCLUDE_DIRS}
 )
 
-target_link_libraries(titancore_cuda PUBLIC
+target_link_libraries(novatorch_cuda PUBLIC
     CUDA::cudart
     CUDA::curand
     CUDA::cublas
@@ -97,27 +97,27 @@ target_link_libraries(titancore_cuda PUBLIC
     cuda  # Driver API for JIT
 )
 
-set_target_properties(titancore_cuda PROPERTIES
+set_target_properties(novatorch_cuda PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )
 
 # -----------------------------------------------------------------------
-# Python extension module (_titancore_C)
+# Python extension module (_novatorch_C)
 # -----------------------------------------------------------------------
 set_source_files_properties(bindings/python_bindings.cpp PROPERTIES LANGUAGE CUDA)
 
-pybind11_add_module(_titancore_C MODULE
+pybind11_add_module(_novatorch_C MODULE
     bindings/python_bindings.cpp
 )
 
-target_include_directories(_titancore_C PRIVATE
+target_include_directories(_novatorch_C PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CUDAToolkit_INCLUDE_DIRS}
 )
 
-target_link_libraries(_titancore_C PRIVATE
-    titancore_cuda
+target_link_libraries(_novatorch_C PRIVATE
+    novatorch_cuda
     CUDA::cudart
     CUDA::curand
     CUDA::cublas
@@ -126,17 +126,17 @@ target_link_libraries(_titancore_C PRIVATE
 )
 
 if(NCCL_LIB)
-    target_link_libraries(_titancore_C PRIVATE ${NCCL_LIB})
+    target_link_libraries(_novatorch_C PRIVATE ${NCCL_LIB})
 endif()
 
-set_target_properties(_titancore_C PROPERTIES
+set_target_properties(_novatorch_C PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
-    LIBRARY_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_SOURCE_DIR}/titancore
-    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/titancore
-    LIBRARY_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_SOURCE_DIR}/titancore
-    RUNTIME_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_SOURCE_DIR}/titancore
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/titancore
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_SOURCE_DIR}/titancore
+    LIBRARY_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_SOURCE_DIR}/novatorch
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/novatorch
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_SOURCE_DIR}/novatorch
+    RUNTIME_OUTPUT_DIRECTORY         ${CMAKE_CURRENT_SOURCE_DIR}/novatorch
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/novatorch
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_CURRENT_SOURCE_DIR}/novatorch
 )
 
 # -----------------------------------------------------------------------
@@ -152,7 +152,7 @@ target_include_directories(test_tensor PRIVATE
 )
 
 target_link_libraries(test_tensor PRIVATE
-    titancore_cuda
+    novatorch_cuda
     CUDA::cudart
     CUDA::curand
     cuda
@@ -165,13 +165,13 @@ set_target_properties(test_tensor PROPERTIES
 # -----------------------------------------------------------------------
 # Install rules
 # -----------------------------------------------------------------------
-install(TARGETS _titancore_C
-    LIBRARY DESTINATION titancore
-    RUNTIME DESTINATION titancore
+install(TARGETS _novatorch_C
+    LIBRARY DESTINATION novatorch
+    RUNTIME DESTINATION novatorch
 )
 
-install(DIRECTORY titancore/
-    DESTINATION titancore
+install(DIRECTORY novatorch/
+    DESTINATION novatorch
     FILES_MATCHING PATTERN "*.py"
 )
 
@@ -180,7 +180,7 @@ install(DIRECTORY titancore/
 # -----------------------------------------------------------------------
 message(STATUS "")
 message(STATUS "==============================================================")
-message(STATUS "  TitanCore Configuration")
+message(STATUS "  novatorch Configuration")
 message(STATUS "==============================================================")
 message(STATUS "  CUDA version:        ${CUDAToolkit_VERSION}")
 message(STATUS "  CUDA architectures:  ${CMAKE_CUDA_ARCHITECTURES}")

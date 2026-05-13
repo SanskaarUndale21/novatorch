@@ -1,4 +1,4 @@
-# TitanCore
+﻿# novatorch
 
 Production-grade CUDA deep learning framework built from scratch.
 
@@ -56,7 +56,7 @@ pip install numpy tqdm
 ### 2. Build with pip (recommended)
 
 ```bash
-cd TitanCore
+cd novatorch
 pip install -e .
 ```
 
@@ -65,7 +65,7 @@ This calls CMake under the hood and installs the package in editable mode.
 ### 3. Manual CMake build
 
 ```bash
-# From TitanCore/
+# From novatorch/
 mkdir build && cd build
 
 # Linux
@@ -77,12 +77,12 @@ cmake .. -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
 cmake --build . --config Release --parallel
 ```
 
-The compiled `_titancore_C.pyd` (Windows) or `_titancore_C.so` (Linux) will be placed in `titancore/`.
+The compiled `_novatorch_C.pyd` (Windows) or `_novatorch_C.so` (Linux) will be placed in `novatorch/`.
 
 ### 4. Verify the build
 
 ```bash
-python -c "import titancore as tc; print(tc.__version__); print('CUDA:', tc.cuda_available())"
+python -c "import novatorch as tc; print(tc.__version__); print('CUDA:', tc.cuda_available())"
 ```
 
 Expected output:
@@ -95,7 +95,7 @@ CUDA: True
 
 ## GPU Architecture Targeting
 
-By default TitanCore targets SM 75, 80, 86, 89, 90 (Turing through Hopper).
+By default novatorch targets SM 75, 80, 86, 89, 90 (Turing through Hopper).
 
 To target only your specific GPU (faster compile):
 
@@ -119,7 +119,7 @@ Or let CMake detect automatically via setup.py (calls `nvidia-smi`).
 ### Tensor operations
 
 ```python
-import titancore as tc
+import novatorch as tc
 
 # Create tensors
 x = tc.Tensor.randn([32, 512])     # random normal on CUDA
@@ -166,7 +166,7 @@ print(x.grad)   # gradient w.r.t. x
 ### Neural Network
 
 ```python
-import titancore as tc
+import novatorch as tc
 
 # Build a CNN
 model = tc.Sequential()
@@ -201,7 +201,7 @@ print(f"Parameters: {model.num_parameters():,}")
 ### GPT / Transformer
 
 ```python
-import titancore as tc
+import novatorch as tc
 
 cfg = tc.GPTConfig()
 cfg.vocab_size  = 50257
@@ -262,7 +262,7 @@ out = jit.execute("sigmoid(add(mul(x, 2.0), b))", {"x": x, "b": b})
 ```python
 optimizer = tc.AdamW(model, lr=3e-4, weight_decay=0.01)
 
-from titancore.optim import LinearWarmupCosineDecay
+from novatorch.optim import LinearWarmupCosineDecay
 scheduler = LinearWarmupCosineDecay(optimizer,
     warmup_steps=100,
     total_steps=10000,
@@ -284,7 +284,7 @@ for step in range(10000):
 ### DataLoader
 
 ```python
-from titancore.data import MNISTDataset, CIFAR10Dataset, DataLoader
+from novatorch.data import MNISTDataset, CIFAR10Dataset, DataLoader
 
 # MNIST
 train_ds = MNISTDataset(root="./data", train=True, download=True)
@@ -397,14 +397,14 @@ Open **http://localhost:8000** to see:
 - CUDA kernel timing table
 - Temperature and power draw
 
-Run training in a separate terminal - the dashboard will pick up metrics from TitanCore's built-in profiler automatically.
+Run training in a separate terminal - the dashboard will pick up metrics from novatorch's built-in profiler automatically.
 
 ---
 
 ## Project Structure
 
 ```
-TitanCore/
+novatorch/
 |-- core/
 |   |-- dtype.h              # FP32/FP16/BF16/INT8 type system
 |   |-- device.h             # CUDA device management
@@ -447,7 +447,7 @@ TitanCore/
 |   `-- profiler.h           # CUDA profiler with kernel timing + GPU metrics
 |-- distributed/
 |   `-- nccl_comm.h          # NCCL multi-GPU ProcessGroup + DataParallel
-|-- titancore/               # Python package
+|-- novatorch/               # Python package
 |   |-- __init__.py          # Main public API
 |   |-- nn/__init__.py
 |   |-- nn/modules.py        # High-level Python nn composites
@@ -497,7 +497,7 @@ Parses expression strings like `"relu(add(x, b))"` into an AST, generates inline
 
 ## Troubleshooting
 
-**`ModuleNotFoundError: No module named 'titancore._titancore_C'`**
+**`ModuleNotFoundError: No module named 'novatorch._novatorch_C'`**
 - Build the C extension first: `pip install -e .`
 - Check `build/` directory for compile errors
 - Verify CUDA toolkit is on `PATH`

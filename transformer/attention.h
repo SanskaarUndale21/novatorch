@@ -1,11 +1,11 @@
-#pragma once
+﻿#pragma once
 #include "../nn/module.h"
 #include "../nn/layers/linear.h"
 #include "../nn/activations/activations.h"
 #include "../cuda/kernels/flash_attention.cuh"
 #include <cmath>
 
-namespace titancore {
+namespace novatorch {
 namespace transformer {
 
 // ---------------------------------------------------------------
@@ -335,4 +335,4 @@ private:
 };
 
 } // namespace transformer
-} // namespace titancore
+} // namespace novatorch

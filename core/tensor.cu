@@ -1,4 +1,4 @@
-#include "tensor.h"
+﻿#include "tensor.h"
 #include "device.h"
 #include "../cuda/memory_pool.h"
 #include "../cuda/kernels/elementwise.cuh"
@@ -13,7 +13,7 @@
 #include <cstring>
 #include <cassert>
 
-namespace titancore {
+namespace novatorch {
 
 // ---------------------------------------------------------------
 // Storage
@@ -717,4 +717,4 @@ Tensor stack(const std::vector<Tensor>& ts, int dim) { return Tensor::stack(ts, 
 Tensor transpose(const Tensor& a, int d0, int d1)    { return a.transpose(d0, d1); }
 Tensor reshape(const Tensor& a, const Shape& shape)  { return a.reshape(shape); }
 
-} // namespace titancore
+} // namespace novatorch

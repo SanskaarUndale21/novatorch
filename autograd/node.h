@@ -1,11 +1,11 @@
-#pragma once
+﻿#pragma once
 #include <vector>
 #include <memory>
 #include <functional>
 #include <string>
 #include "../core/tensor.h"
 
-namespace titancore {
+namespace novatorch {
 namespace autograd {
 
 // Forward declarations
@@ -108,4 +108,4 @@ inline bool any_requires_grad(const std::vector<Tensor>& inputs) {
 }
 
 } // namespace autograd
-} // namespace titancore
+} // namespace novatorch

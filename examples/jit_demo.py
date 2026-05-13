@@ -1,4 +1,4 @@
-"""
+﻿"""
 Demonstrate JIT CUDA kernel compilation.
 
 Usage:
@@ -7,12 +7,12 @@ Usage:
 import sys
 sys.path.insert(0, ".")
 
-import titancore as tc
+import novatorch as tc
 
 
 def main():
     print("=" * 60)
-    print("TitanCore JIT Kernel Compiler Demo")
+    print("novatorch JIT Kernel Compiler Demo")
     print("=" * 60)
 
     if not tc.cuda_available():

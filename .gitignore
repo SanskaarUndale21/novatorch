@@ -14,9 +14,9 @@ __pycache__/
 *.o
 *.bin
 
-# CUDA compiled outputs (keep .pyd in titancore/ for distribution)
-titancore/*.pyd
-titancore/Release/
+# CUDA compiled outputs (keep .pyd in novatorch/ for distribution)
+novatorch/*.pyd
+novatorch/Release/
 
 # CMake
 CMakeCache.txt
@@ -35,8 +35,8 @@ pip-wheel-metadata/
 .installed.cfg
 MANIFEST
 
-# Data
-data/
+# Data downloads (not novatorch/data/ source)
+/data/
 *.gz
 *.tar
 *.zip

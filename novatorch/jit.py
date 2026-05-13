@@ -1,8 +1,8 @@
-"""Python-level JIT CUDA kernel compiler utilities."""
+﻿"""Python-level JIT CUDA kernel compiler utilities."""
 import contextlib
 
 try:
-    from . import _titancore_C as _C
+    from . import _novatorch_C as _C
 
     def execute(expr: str, **inputs):
         """Execute a fused JIT kernel expression with named tensor inputs.
@@ -29,7 +29,7 @@ try:
         """Context manager that prints JIT cache usage after the block."""
         jit = _C.JITCompiler.instance()
         yield jit
-        print("[TitanCore JIT] Kernel cache active.")
+        print("[novatorch JIT] Kernel cache active.")
 
     __all__ = ["execute", "compile", "kernel_cache_stats"]
 

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <vector>
 #include <unordered_map>
 #include <memory>
@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include "../core/tensor.h"
 
-namespace titancore {
+namespace novatorch {
 namespace nn {
 
 class Module;
@@ -245,4 +245,4 @@ private:
 };
 
 } // namespace nn
-} // namespace titancore
+} // namespace novatorch

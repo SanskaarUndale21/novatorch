@@ -1,11 +1,11 @@
-#pragma once
+﻿#pragma once
 #include <cstdint>
 #include <string>
 #include <stdexcept>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
-namespace titancore {
+namespace novatorch {
 
 enum class DType : uint8_t {
     Float32 = 0,
@@ -86,4 +86,4 @@ inline auto dispatch_dtype(DType dt, Fn&& fn) {
     }
 }
 
-} // namespace titancore
+} // namespace novatorch

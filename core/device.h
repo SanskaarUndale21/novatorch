@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <cuda_runtime.h>
 #include <string>
 #include <vector>
@@ -16,7 +16,7 @@
 
 #define CUDA_CHECK_LAST()  CUDA_CHECK(cudaGetLastError())
 
-namespace titancore {
+namespace novatorch {
 
 enum class DeviceType : uint8_t { CPU = 0, CUDA = 1 };
 
@@ -137,4 +137,4 @@ inline void set_device(int idx)        { DeviceManager::instance().set_device(id
 inline int  current_device()           { return DeviceManager::instance().current_device(); }
 inline void synchronize(int idx = -1)  { DeviceManager::instance().synchronize(idx); }
 
-} // namespace titancore
+} // namespace novatorch

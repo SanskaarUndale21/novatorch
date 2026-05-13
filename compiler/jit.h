@@ -1,6 +1,6 @@
-#pragma once
+﻿#pragma once
 /*
- * TitanCore JIT CUDA Kernel Compiler
+ * novatorch JIT CUDA Kernel Compiler
  * Uses NVRTC (NVIDIA Runtime Compilation) to JIT-compile
  * fused CUDA kernels from expression strings at runtime.
  *
@@ -35,7 +35,7 @@
         }                                                                           \
     } while(0)
 
-namespace titancore {
+namespace novatorch {
 namespace jit {
 
 // ---------------------------------------------------------------
@@ -416,4 +416,4 @@ inline Tensor jit_execute(const std::string& expr,
 }
 
 } // namespace jit
-} // namespace titancore
+} // namespace novatorch

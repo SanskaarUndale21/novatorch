@@ -1,5 +1,5 @@
-"""
-TitanCore setup.py - builds the CUDA extension via CMake.
+﻿"""
+novatorch setup.py - builds the CUDA extension via CMake.
 Supports both `pip install .` and `python setup.py build_ext --inplace`.
 """
 import os
@@ -17,7 +17,7 @@ class CMakeBuild(build_ext):
         try:
             subprocess.check_call(["cmake", "--version"])
         except OSError:
-            raise RuntimeError("CMake must be installed to build TitanCore")
+            raise RuntimeError("CMake must be installed to build novatorch")
 
         for ext in self.extensions:
             self.build_extension(ext)
@@ -75,21 +75,21 @@ def detect_cuda_arch():
 
 
 setup(
-    name="titancore",
+    name="novatorch",
     version="0.1.0",
-    author="TitanCore Contributors",
+    author="novatorch Contributors",
     description="Production-grade CUDA deep learning framework",
     long_description=(Path(__file__).parent / "README.md").read_text(errors="ignore"),
     long_description_content_type="text/markdown",
     packages=[
-        "titancore",
-        "titancore.nn",
-        "titancore.optim",
-        "titancore.data",
-        "titancore.profiler",
-        "titancore.jit",
+        "novatorch",
+        "novatorch.nn",
+        "novatorch.optim",
+        "novatorch.data",
+        "novatorch.profiler",
+        "novatorch.jit",
     ],
-    ext_modules=[Extension("titancore._titancore_C", sources=[])],
+    ext_modules=[Extension("novatorch._novatorch_C", sources=[])],
     cmdclass={"build_ext": CMakeBuild},
     python_requires=">=3.9",
     install_requires=[

@@ -1,7 +1,7 @@
-#pragma once
+﻿#pragma once
 #include "../module.h"
 
-namespace titancore {
+namespace novatorch {
 namespace nn {
 
 // Global (free function) kernel - __global__ cannot be a class member
@@ -60,4 +60,4 @@ private:
 };
 
 } // namespace nn
-} // namespace titancore
+} // namespace novatorch

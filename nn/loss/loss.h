@@ -1,9 +1,9 @@
-#pragma once
+﻿#pragma once
 #include "../module.h"
 #include "../activations/activations.h"
 #include <cassert>
 
-namespace titancore {
+namespace novatorch {
 namespace nn {
 
 // ---------------------------------------------------------------
@@ -202,4 +202,4 @@ public:
 };
 
 } // namespace nn
-} // namespace titancore
+} // namespace novatorch

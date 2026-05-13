@@ -1,10 +1,10 @@
-#pragma once
+﻿#pragma once
 #include <cuda_runtime.h>
 #include <mma.h>
 #include <cuda_fp16.h>
 #include <cooperative_groups.h>
 
-namespace titancore {
+namespace novatorch {
 namespace kernels {
 
 using namespace nvcuda::wmma;
@@ -264,4 +264,4 @@ inline void launch_batched_sgemm(
 }
 
 } // namespace kernels
-} // namespace titancore
+} // namespace novatorch

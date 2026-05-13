@@ -1,7 +1,7 @@
-"""titancore.nn - Neural network module API"""
+﻿"""novatorch.nn - Neural network module API"""
 
 try:
-    from .._titancore_C import (
+    from .._novatorch_C import (
         Module, Sequential,
         Linear,
         Conv2d,

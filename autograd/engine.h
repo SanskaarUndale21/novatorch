@@ -1,8 +1,8 @@
-#pragma once
+﻿#pragma once
 #include "../core/tensor.h"
 #include "node.h"
 
-namespace titancore {
+namespace novatorch {
 namespace autograd {
 
 class Engine {
@@ -17,4 +17,4 @@ public:
 };
 
 } // namespace autograd
-} // namespace titancore
+} // namespace novatorch

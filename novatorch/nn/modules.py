@@ -1,9 +1,9 @@
-"""
+﻿"""
 Higher-level Python nn modules built on top of the C extension.
 These are pure-Python wrappers that compose C primitives.
 """
 try:
-    import titancore._titancore_C as _C
+    import novatorch._novatorch_C as _C
     _HAS_C = True
 except ImportError:
     _HAS_C = False

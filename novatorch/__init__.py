@@ -1,8 +1,8 @@
-"""
-TitanCore - Production-grade CUDA Deep Learning Framework
+﻿"""
+novatorch - Production-grade CUDA Deep Learning Framework
 
 Usage:
-    import titancore as tc
+    import novatorch as tc
 
     x = tc.Tensor.randn([32, 784])
     model = tc.Linear(784, 10)
@@ -32,12 +32,12 @@ if sys.platform == "win32":
 # Try to import the compiled C extension
 _C_AVAILABLE = False
 try:
-    from . import _titancore_C as _C
+    from . import _novatorch_C as _C
     _C_AVAILABLE = True
 except ImportError as e:
     import warnings
     warnings.warn(
-        f"TitanCore C extension not found: {e}\n"
+        f"novatorch C extension not found: {e}\n"
         "Build the extension first:\n"
         "  pip install -e .          (or)\n"
         "  python setup.py build_ext --inplace\n"

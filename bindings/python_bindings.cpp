@@ -1,4 +1,4 @@
-#include <pybind11/pybind11.h>
+﻿#include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/functional.h>
 #include <pybind11/numpy.h>
@@ -22,7 +22,7 @@
 
 namespace py = pybind11;
 using namespace pybind11::literals;
-using namespace titancore;
+using namespace novatorch;
 
 // ---------------------------------------------------------------
 // Numpy <-> Tensor conversion helpers
@@ -55,8 +55,8 @@ py::array_t<float> tensor_to_numpy(const Tensor& t) {
 // ---------------------------------------------------------------
 // PYBIND11 MODULE
 // ---------------------------------------------------------------
-PYBIND11_MODULE(_titancore_C, m) {
-    m.doc() = "TitanCore CUDA Deep Learning Framework";
+PYBIND11_MODULE(_novatorch_C, m) {
+    m.doc() = "novatorch CUDA Deep Learning Framework";
 
     // -----------------------------------------------
     // DType enum
@@ -529,17 +529,17 @@ PYBIND11_MODULE(_titancore_C, m) {
     // -----------------------------------------------
     // Device management
     // -----------------------------------------------
-    m.def("set_device",    &titancore::set_device);
-    m.def("current_device",&titancore::current_device);
+    m.def("set_device",    &novatorch::set_device);
+    m.def("current_device",&novatorch::current_device);
     m.def("synchronize",   []() { cudaDeviceSynchronize(); });
-    m.def("empty_cache",   [](int dev) { titancore::cuda::empty_cache(dev); }, py::arg("device") = 0);
+    m.def("empty_cache",   [](int dev) { novatorch::cuda::empty_cache(dev); }, py::arg("device") = 0);
 
     m.def("num_gpus", []() {
         int n; cudaGetDeviceCount(&n); return n;
     });
 
     m.def("cuda_memory_stats", [](int dev) {
-        auto& alloc = titancore::cuda::CachingAllocator::instance(dev);
+        auto& alloc = novatorch::cuda::CachingAllocator::instance(dev);
         auto s = alloc.stats();
         return py::dict(
             "current_bytes"_a  = s.current_bytes,

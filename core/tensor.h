@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <vector>
 #include <memory>
 #include <string>
@@ -12,7 +12,7 @@
 #include "device.h"
 #include "../cuda/memory_pool.h"
 
-namespace titancore {
+namespace novatorch {
 
 class TensorImpl;
 class Tensor;
@@ -257,4 +257,4 @@ Tensor stack(const std::vector<Tensor>& ts, int dim = 0);
 Tensor transpose(const Tensor& a, int d0, int d1);
 Tensor reshape(const Tensor& a, const Shape& shape);
 
-} // namespace titancore
+} // namespace novatorch

@@ -1,5 +1,5 @@
-"""
-TitanCore test suite.
+﻿"""
+novatorch test suite.
 
 Tests cover:
 - Tensor creation, ops, dtype, device transfer
@@ -32,9 +32,9 @@ def assert_close(a, b, atol=1e-4, rtol=1e-4, msg=""):
 
 
 def get_tc():
-    """Import TitanCore, skip if not built."""
+    """Import novatorch, skip if not built."""
     try:
-        import titancore as tc
+        import novatorch as tc
         return tc
     except ImportError:
         return None
@@ -381,7 +381,7 @@ class TestTransformer:
 # -----------------------------------------------------------------------
 class TestData:
     def test_random_dataset(self, tc):
-        from titancore.data import RandomDataset, DataLoader
+        from novatorch.data import RandomDataset, DataLoader
         ds     = RandomDataset(100, (3, 32, 32), 10)
         loader = DataLoader(ds, batch_size=16, shuffle=True, device_str="cpu")
 
@@ -393,7 +393,7 @@ class TestData:
             break
 
     def test_tensor_dataset(self, tc):
-        from titancore.data import TensorDataset, DataLoader
+        from novatorch.data import TensorDataset, DataLoader
         X = np.random.randn(50, 8).astype(np.float32)
         y = np.random.randint(0, 2, 50).astype(np.float32)
         ds     = TensorDataset(X, y)
@@ -424,13 +424,13 @@ class TestData:
 def run_all_tests():
     tc = get_tc()
     if tc is None:
-        print("TitanCore C extension not built. Build first:")
+        print("novatorch C extension not built. Build first:")
         print("  pip install -e .")
         print("  cmake -B build && cmake --build build --config Release")
         return False
 
     print("\n" + "=" * 60)
-    print("TitanCore Test Suite")
+    print("novatorch Test Suite")
     if tc.cuda_available():
         print(f"CUDA: Available ({tc.num_gpus()} GPU(s))")
     else:
