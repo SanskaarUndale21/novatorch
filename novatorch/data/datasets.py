@@ -14,11 +14,16 @@ class MNISTDataset(Dataset):
     MNIST handwritten digits.
     Auto-downloads if not present.
     """
-    URLS = {
-        "train_images": "http://yann.lecun.com/exdb/mnist/train-images-idx3-ubyte.gz",
-        "train_labels": "http://yann.lecun.com/exdb/mnist/train-labels-idx1-ubyte.gz",
-        "test_images":  "http://yann.lecun.com/exdb/mnist/t10k-images-idx3-ubyte.gz",
-        "test_labels":  "http://yann.lecun.com/exdb/mnist/t10k-labels-idx1-ubyte.gz",
+    # yann.lecun.com no longer serves these files; try the known mirrors in order
+    MIRRORS = [
+        "https://ossci-datasets.s3.amazonaws.com/mnist/",
+        "https://storage.googleapis.com/cvdf-datasets/mnist/",
+    ]
+    FILES = {
+        "train_images": "train-images-idx3-ubyte.gz",
+        "train_labels": "train-labels-idx1-ubyte.gz",
+        "test_images":  "t10k-images-idx3-ubyte.gz",
+        "test_labels":  "t10k-labels-idx1-ubyte.gz",
     }
 
     def __init__(self, root: str = "./data/mnist", train: bool = True,
@@ -42,23 +47,33 @@ class MNISTDataset(Dataset):
         return len(self.images)
 
     def __getitem__(self, idx):
-        img = self.images[idx].reshape(1, 28, 28)  # [C, H, W]
-        lbl = np.array(self.labels[idx], dtype=np.float32)
+        img = self.images[idx].reshape(1, 28, 28).astype(np.float32)   # [C, H, W]
+        lbl = np.int32(self.labels[idx])
         return img, lbl
 
     def _download(self):
         prefix = "train" if self.train else "test"
         for key in [f"{prefix}_images", f"{prefix}_labels"]:
             path = os.path.join(self.root, key)
-            if not os.path.exists(path):
-                url = self.URLS[key]
-                gz_path = path + ".gz"
-                print(f"Downloading {url}...")
-                urllib.request.urlretrieve(url, gz_path)
-                with gzip.open(gz_path, "rb") as f_in:
-                    with open(path, "wb") as f_out:
-                        f_out.write(f_in.read())
-                os.remove(gz_path)
+            if os.path.exists(path):
+                continue
+            gz_path = path + ".gz"
+            last_error = None
+            for mirror in self.MIRRORS:
+                url = mirror + self.FILES[key]
+                try:
+                    print(f"Downloading {url} ...")
+                    urllib.request.urlretrieve(url, gz_path)
+                    last_error = None
+                    break
+                except Exception as err:       # try the next mirror
+                    last_error = err
+            if last_error is not None:
+                raise RuntimeError(
+                    f"could not download MNIST file '{self.FILES[key]}': {last_error}")
+            with gzip.open(gz_path, "rb") as f_in, open(path, "wb") as f_out:
+                f_out.write(f_in.read())
+            os.remove(gz_path)
 
     def _load_images(self, path):
         with open(path, "rb") as f:
@@ -100,8 +115,8 @@ class CIFAR10Dataset(Dataset):
         return len(self.images)
 
     def __getitem__(self, idx):
-        img = self.images[idx].reshape(3, 32, 32)
-        lbl = np.array(self.labels[idx], dtype=np.float32)
+        img = self.images[idx].reshape(3, 32, 32).astype(np.float32)
+        lbl = np.int32(self.labels[idx])
         return img, lbl
 
     def _download(self):
@@ -135,7 +150,7 @@ class CIFAR10Dataset(Dataset):
             labels.extend(d[b"labels"])
 
         images = np.concatenate(images, axis=0).astype(np.uint8)
-        labels = np.array(labels, dtype=np.int64)
+        labels = np.array(labels, dtype=np.int32)
         return images, labels
 
 
@@ -145,7 +160,7 @@ class RandomDataset(Dataset):
                  seed=42):
         rng = np.random.RandomState(seed)
         self.data   = rng.randn(num_samples, *input_shape).astype(np.float32)
-        self.labels = rng.randint(0, num_classes, num_samples).astype(np.float32)
+        self.labels = rng.randint(0, num_classes, num_samples).astype(np.int32)
 
     def __len__(self):
         return len(self.data)

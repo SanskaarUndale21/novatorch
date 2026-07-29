@@ -41,6 +41,12 @@ MANIFEST
 *.tar
 *.zip
 
+# Saved weights and checkpoints produced by the examples
+*.npz
+
+# Claude Code workspace
+.claude/
+
 # IDE
 .vscode/
 .idea/

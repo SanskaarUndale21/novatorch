@@ -1,80 +1,49 @@
-﻿"""
-Higher-level Python nn modules built on top of the C extension.
-These are pure-Python wrappers that compose C primitives.
-"""
-try:
-    import novatorch._novatorch_C as _C
-    _HAS_C = True
-except ImportError:
-    _HAS_C = False
+"""Composite blocks built from the C++ layers."""
+from .._novatorch_C import (
+    Conv2d, BatchNorm2d, Linear, Dropout, functional as F,
+)
+from .module import Module
 
 
-class ResidualBlock:
-    """Simple residual block: out = F(x) + x"""
+class ConvBnRelu(Module):
+    """Conv2d -> BatchNorm2d -> ReLU"""
+
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0):
+        super().__init__()
+        self.conv = Conv2d(in_channels, out_channels, kernel_size, stride, padding, bias=False)
+        self.bn = BatchNorm2d(out_channels)
+
+    def forward(self, x):
+        return F.relu(self.bn(self.conv(x)))
+
+
+class ResidualBlock(Module):
+    """Two 3x3 convolutions with a skip connection (ResNet basic block)."""
+
     def __init__(self, channels, kernel_size=3):
-        if not _HAS_C:
-            raise RuntimeError("C extension required")
-        self.conv1 = _C.Conv2d(channels, channels, kernel_size, padding=kernel_size//2)
-        self.conv2 = _C.Conv2d(channels, channels, kernel_size, padding=kernel_size//2)
-        self.bn1   = _C.BatchNorm2d(channels)
-        self.bn2   = _C.BatchNorm2d(channels)
-        self.relu  = _C.ReLU()
+        super().__init__()
+        pad = kernel_size // 2
+        self.conv1 = Conv2d(channels, channels, kernel_size, 1, pad, bias=False)
+        self.bn1 = BatchNorm2d(channels)
+        self.conv2 = Conv2d(channels, channels, kernel_size, 1, pad, bias=False)
+        self.bn2 = BatchNorm2d(channels)
 
-    def __call__(self, x):
-        residual = x
-        out = self.relu(self.bn1(self.conv1(x)))
-        out = self.bn2(self.conv2(out))
-        return self.relu(out + residual)
-
-    def parameters(self):
-        p = []
-        for m in [self.conv1, self.conv2, self.bn1, self.bn2]:
-            p.extend(m.parameters())
-        return p
-
-    def train(self, mode=True):
-        for m in [self.conv1, self.conv2, self.bn1, self.bn2]:
-            m.train(mode)
-
-    def eval(self):
-        self.train(False)
+    def forward(self, x):
+        h = F.relu(self.bn1(self.conv1(x)))
+        h = self.bn2(self.conv2(h))
+        return F.relu(h + x)
 
 
-class ConvBnRelu:
-    """Fused Conv -> BatchNorm -> ReLU block"""
-    def __init__(self, in_ch, out_ch, kernel_size, stride=1, padding=0):
-        if not _HAS_C:
-            raise RuntimeError("C extension required")
-        self.conv = _C.Conv2d(in_ch, out_ch, kernel_size, stride, padding, bias=False)
-        self.bn   = _C.BatchNorm2d(out_ch)
-        self.relu = _C.ReLU()
+class MLPBlock(Module):
+    """Linear -> GELU -> Dropout -> Linear"""
 
-    def __call__(self, x):
-        return self.relu(self.bn(self.conv(x)))
-
-    def parameters(self):
-        return self.conv.parameters() + self.bn.parameters()
-
-    def train(self, mode=True):
-        self.conv.train(mode)
-        self.bn.train(mode)
-
-    def eval(self):
-        self.train(False)
-
-
-class MLPBlock:
-    """Multi-layer perceptron block: Linear -> GELU -> Dropout -> Linear"""
     def __init__(self, d_in, d_hidden, d_out, dropout=0.1):
-        if not _HAS_C:
-            raise RuntimeError("C extension required")
-        self.fc1  = _C.Linear(d_in, d_hidden)
-        self.fc2  = _C.Linear(d_hidden, d_out)
-        self.act  = _C.GELU()
-        self.drop = _C.Dropout(dropout)
+        super().__init__()
+        self.fc1 = Linear(d_in, d_hidden)
+        self.fc2 = Linear(d_hidden, d_out)
+        self.dropout = dropout
 
-    def __call__(self, x):
-        return self.fc2(self.drop(self.act(self.fc1(x))))
-
-    def parameters(self):
-        return self.fc1.parameters() + self.fc2.parameters()
+    def forward(self, x):
+        h = F.gelu(self.fc1(x))
+        h = F.dropout(h, self.dropout, self.training)
+        return self.fc2(h)

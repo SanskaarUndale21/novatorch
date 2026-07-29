@@ -1,124 +1,71 @@
-﻿#pragma once
-#include "../module.h"
-#include "../../autograd/functions.h"
+#pragma once
 #include <cmath>
+#include <functional>
+#include "../module.h"
+#include "../../core/ops.h"
 
 namespace novatorch {
 namespace nn {
 
-// ---------------------------------------------------------------
-// Linear (fully connected) layer
-// y = x @ W^T + b
-// ---------------------------------------------------------------
+// y = x @ W^T + b     W: [out_features, in_features]
 class Linear : public Module {
 public:
     Linear(int in_features, int out_features, bool bias = true)
-        : in_features_(in_features), out_features_(out_features), has_bias_(bias)
-    {
-        // Kaiming uniform initialization: sqrt(1/fan_in)
-        float bound = std::sqrt(1.f / in_features);
-        auto W = Tensor::randn({out_features, in_features});
-        // Scale to [-bound, bound]
-        W = W * bound;
+        : in_(in_features), out_(out_features), use_bias_(bias) {
+        Tensor w = Tensor::empty({out_features, in_features}, DType::Float32, Device::cuda());
+        init::kaiming_uniform_(w);
+        register_parameter("weight", w);
 
-        weight_ = &register_parameter("weight", W);
-
-        if (bias) {
-            auto b = Tensor::zeros({out_features});
-            bias_  = &register_parameter("bias", b);
+        if (use_bias_) {
+            Tensor b = Tensor::empty({out_features}, DType::Float32, Device::cuda());
+            float bound = 1.f / std::sqrt(static_cast<float>(std::max(in_features, 1)));
+            b.uniform_(-bound, bound);
+            register_parameter("bias", b);
         }
     }
 
-    Tensor forward(const Tensor& input) override {
-        // input: [..., in_features]
-        // weight: [out_features, in_features]
-        // output: [..., out_features]
-        Tensor& W = weight_->tensor();
-        Tensor out;
-
-        if (input.ndim() == 2) {
-            // Standard: [batch, in] -> [batch, out]
-            out = input.matmul(W.transpose(0, 1));
-        } else {
-            // Handle [..., in] via reshape
-            int64_t batch = 1;
-            for (int i = 0; i < input.ndim() - 1; ++i) batch *= input.size(i);
-            auto x2d = input.reshape({batch, in_features_});
-            out = x2d.matmul(W.transpose(0, 1));
-            Shape out_shape(input.shape().begin(), input.shape().end() - 1);
-            out_shape.push_back(out_features_);
-            out = out.reshape(out_shape);
-        }
-
-        if (has_bias_) {
-            Tensor& b = bias_->tensor();
-            out = out + b.expand(out.shape());
-        }
-
-        // Autograd: set up backward graph
-        if (input.requires_grad() || W.requires_grad()) {
-            auto node = std::make_shared<autograd::MatMulBackward>(
-                autograd::SavedTensor(input),
-                autograd::SavedTensor(W.transpose(0, 1)));
-            node->set_num_inputs(2);
-            node->set_next_edges(autograd::collect_next_edges({input, W}));
-            out.impl()->grad_fn  = node;
-            out.impl()->output_nr = 0;
-            out.set_requires_grad(true);
-        }
-
-        return out;
+    Tensor forward(const Tensor& x) override {
+        return ops::linear(x, weight(), use_bias_ ? bias() : Tensor());
     }
 
-    std::string name() const override { return "Linear"; }
-    int in_features()  const { return in_features_; }
-    int out_features() const { return out_features_; }
+    Tensor& weight() { return params_["weight"].tensor(); }
+    Tensor& bias()   { return params_["bias"].tensor(); }
+    bool has_bias()    const { return use_bias_; }
+    int  in_features()  const { return in_; }
+    int  out_features() const { return out_; }
 
-    Tensor& weight() { return weight_->tensor(); }
-    Tensor& bias()   { return bias_->tensor(); }
+    std::string name() const override {
+        return "Linear(in=" + std::to_string(in_) + ", out=" + std::to_string(out_) +
+               ", bias=" + (use_bias_ ? "true" : "false") + ")";
+    }
 
 private:
-    int in_features_, out_features_;
-    bool has_bias_;
-    Parameter* weight_ = nullptr;
-    Parameter* bias_   = nullptr;
+    int  in_, out_;
+    bool use_bias_;
 };
 
-// ---------------------------------------------------------------
-// Bilinear: y = x1 @ W @ x2^T + b
-// ---------------------------------------------------------------
-class Bilinear : public Module {
+// Flattens dimensions [start_dim, end_dim] into a single one
+class Flatten : public Module {
 public:
-    Bilinear(int in1, int in2, int out, bool bias = true)
-        : in1_(in1), in2_(in2), out_(out)
-    {
-        float bound = std::sqrt(1.f / in1);
-        auto W = Tensor::randn({out, in1, in2}) * bound;
-        weight_ = &register_parameter("weight", W);
-        if (bias) {
-            bias_ = &register_parameter("bias", Tensor::zeros({out}));
-        }
-    }
+    explicit Flatten(int start_dim = 1, int end_dim = -1)
+        : start_(start_dim), end_(end_dim) {}
 
-    Tensor forward(const Tensor& x1, const Tensor& x2) override {
-        // Simplified: x1 [B, in1], x2 [B, in2] -> [B, out]
-        // output[b, o] = sum_i sum_j x1[b,i] * W[o,i,j] * x2[b,j]
-        int B = x1.size(0);
-        auto W = weight_->tensor();  // [out, in1, in2]
-        // x1: [B, in1] -> [B, 1, in1]
-        auto x1e = x1.unsqueeze(1);  // [B, 1, in1]
-        // W: [out, in1, in2] -> [1, out, in1, in2]
-        // Simplified matmul approach
-        auto out = Tensor::zeros({B, out_}, x1.dtype(), x1.device());
-        return out;
-    }
-
-    std::string name() const override { return "Bilinear"; }
+    Tensor forward(const Tensor& x) override { return x.flatten(start_, end_); }
+    std::string name() const override { return "Flatten"; }
 
 private:
-    int in1_, in2_, out_;
-    Parameter* weight_ = nullptr;
-    Parameter* bias_   = nullptr;
+    int start_, end_;
+};
+
+// Wraps an arbitrary callable so it can sit inside a Sequential
+class Lambda : public Module {
+public:
+    explicit Lambda(std::function<Tensor(const Tensor&)> fn) : fn_(std::move(fn)) {}
+    Tensor forward(const Tensor& x) override { return fn_(x); }
+    std::string name() const override { return "Lambda"; }
+
+private:
+    std::function<Tensor(const Tensor&)> fn_;
 };
 
 } // namespace nn

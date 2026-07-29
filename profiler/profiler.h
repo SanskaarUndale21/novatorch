@@ -7,6 +7,8 @@
 #include <memory>
 #include <iostream>
 #include <iomanip>
+#include <sstream>
+#include <algorithm>
 #include <cuda_runtime.h>
 #include "../core/device.h"
 #include "../cuda/streams.h"
@@ -47,21 +49,6 @@ struct GPUMetrics {
     float  sm_clock_mhz;
     float  mem_clock_mhz;
     double timestamp;          // wall clock
-};
-
-// ---------------------------------------------------------------
-// Profiler scope (RAII timer)
-// ---------------------------------------------------------------
-class ScopedTimer {
-public:
-    ScopedTimer(const std::string& name, class Profiler* prof);
-    ~ScopedTimer();
-
-private:
-    std::string name_;
-    class Profiler* prof_;
-    cuda::Event start_event_, stop_event_;
-    cudaStream_t stream_;
 };
 
 // ---------------------------------------------------------------
@@ -246,9 +233,10 @@ private:
     cudaEvent_t start_ = nullptr, stop_ = nullptr;
 };
 
-// Convenience macro
-#define TITAN_PROFILE(name) ProfileScope _profile_scope_(name)
-#define TITAN_PROFILE_BW(name, in_b, out_b) ProfileScope _profile_scope_(name, in_b, out_b)
+// Convenience macros: time the enclosing scope on the current stream
+#define NOVATORCH_PROFILE(name) ::novatorch::profiler::ProfileScope _profile_scope_(name)
+#define NOVATORCH_PROFILE_BW(name, in_b, out_b) \
+    ::novatorch::profiler::ProfileScope _profile_scope_(name, in_b, out_b)
 
 } // namespace profiler
 } // namespace novatorch

@@ -1,9 +1,12 @@
-﻿#include "engine.h"
+#include "engine.h"
 #include "node.h"
+
 #include <queue>
+#include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <stdexcept>
-#include <iostream>
+#include <algorithm>
 
 namespace novatorch {
 namespace autograd {
@@ -11,145 +14,221 @@ namespace autograd {
 uint64_t AutogradNode::next_seq_nr_ = 0;
 
 // ---------------------------------------------------------------
-// AccumulateGrad::apply
+// Leaf gradient accumulation
 // ---------------------------------------------------------------
 std::vector<Tensor> AccumulateGrad::apply(std::vector<Tensor>&& grads) {
-    if (!grads[0].defined()) return {};
-    if (!variable_.defined()) return {};
+    if (grads.empty() || !grads[0].defined()) return {};
+    if (!variable_) return {};
 
-    // Thread-safe gradient accumulation
-    if (!variable_.has_grad()) {
-        // Create grad tensor
-        auto g = Tensor::zeros(variable_.shape(), variable_.dtype(), variable_.device());
-        variable_.impl()->grad = new Tensor(g);
+    NoGradGuard no_grad;
+    Tensor incoming = grads[0];
+    Tensor var(variable_);
+
+    if (incoming.shape() != var.shape()) {
+        if (incoming.numel() == var.numel()) incoming = incoming.reshape(var.shape());
+        else throw std::runtime_error(
+            "AccumulateGrad: gradient shape " + shape_to_string(incoming.shape()) +
+            " does not match parameter shape " + shape_to_string(var.shape()));
     }
-    *variable_.impl()->grad += grads[0];
+
+    if (!variable_->grad) {
+        variable_->grad = std::make_shared<Tensor>(incoming.clone().detach());
+    } else {
+        variable_->grad->add_(incoming);
+    }
     return {};
 }
 
 // ---------------------------------------------------------------
-// Graph execution engine (reverse-mode AD)
-// Implements topological sort + backward traversal
+// Graph wiring helpers
+// ---------------------------------------------------------------
+NodePtr gradient_accumulator(const Tensor& t) {
+    auto impl = t.impl_ptr();
+    if (auto existing = impl->grad_accumulator.lock()) return existing;
+    auto node = std::make_shared<AccumulateGrad>(impl);
+    node->set_num_outputs(1);
+    impl->grad_accumulator = node;
+    return node;
+}
+
+Edge gradient_edge(const Tensor& t) {
+    if (!t.defined()) return Edge();
+    if (t.grad_fn())      return Edge(t.grad_fn(), t.impl()->output_nr);
+    if (t.requires_grad()) return Edge(gradient_accumulator(t), 0);
+    return Edge();
+}
+
+std::vector<Edge> collect_next_edges(const std::vector<Tensor>& inputs) {
+    std::vector<Edge> edges;
+    edges.reserve(inputs.size());
+    for (const auto& t : inputs) edges.push_back(gradient_edge(t));
+    return edges;
+}
+
+Tensor& attach_grad_fn(Tensor& output, const NodePtr& node,
+                       const std::vector<Tensor>& inputs) {
+    node->set_next_edges(collect_next_edges(inputs));
+    output.impl()->grad_fn      = node;
+    output.impl()->output_nr    = 0;
+    output.impl()->requires_grad = true;
+    return output;
+}
+
+// ---------------------------------------------------------------
+// Engine
 // ---------------------------------------------------------------
 Engine& Engine::instance() {
     static Engine e;
     return e;
 }
 
-void Engine::run_backward(
-    Tensor root,
-    const Tensor& grad_root,
-    bool retain_graph,
-    bool create_graph)
-{
+void Engine::run_backward(const Tensor& root, const Tensor& grad_root, bool retain_graph) {
+    execute(root, grad_root, retain_graph, nullptr, nullptr);
+}
+
+std::vector<Tensor> Engine::grad(const Tensor& root, const std::vector<Tensor>& inputs,
+                                 const Tensor& grad_root, bool retain_graph) {
+    std::vector<Tensor> out(inputs.size());
+    execute(root, grad_root, retain_graph, &inputs, &out);
+    return out;
+}
+
+void Engine::execute(const Tensor& root, const Tensor& grad_root, bool retain_graph,
+                     const std::vector<Tensor>* capture_inputs,
+                     std::vector<Tensor>* captured_grads) {
+    if (!root.defined())
+        throw std::runtime_error("backward() called on an undefined tensor");
+
+    NoGradGuard no_grad;   // the backward pass itself is not recorded
+
+    Tensor seed = grad_root;
+    if (!seed.defined()) {
+        if (root.numel() != 1)
+            throw std::runtime_error(
+                "backward() on a non-scalar tensor requires an explicit gradient "
+                "(shape " + shape_to_string(root.shape()) + ")");
+        seed = Tensor::ones(root.shape(), root.dtype(), root.device());
+    }
+
+    // Leaf root: nothing to traverse
     if (!root.grad_fn()) {
-        // Leaf tensor - just accumulate if requires grad
         if (root.requires_grad()) {
-            Tensor g = grad_root.defined() ? grad_root
-                     : Tensor::ones(root.shape(), root.dtype(), root.device());
-            if (!root.has_grad()) {
-                root.impl()->grad = new Tensor(
-                    Tensor::zeros(root.shape(), root.dtype(), root.device()));
+            if (capture_inputs) {
+                for (size_t i = 0; i < capture_inputs->size(); ++i)
+                    if ((*capture_inputs)[i].impl() == root.impl())
+                        (*captured_grads)[i] = seed.clone();
+            } else {
+                AccumulateGrad acc(root.impl_ptr());
+                acc.apply({seed});
             }
-            *root.impl()->grad += g;
         }
         return;
     }
 
-    // Initial gradient
-    Tensor init_grad = grad_root.defined()
-        ? grad_root
-        : Tensor::ones(root.shape(), root.dtype(), root.device());
-
-    // Topological sort via BFS to count reference counts
-    std::unordered_map<AutogradNode*, int> ref_counts;
-    std::queue<AutogradNode*> topo_queue;
-
-    auto count_refs = [&](AutogradNode* node) {
-        std::queue<AutogradNode*> bfs;
-        bfs.push(node);
-        while (!bfs.empty()) {
-            auto* n = bfs.front(); bfs.pop();
-            for (auto& edge : n->next_edges()) {
-                if (!edge.is_valid()) continue;
-                ref_counts[edge.function.get()]++;
-                if (ref_counts[edge.function.get()] == 1)
-                    bfs.push(edge.function.get());
-            }
+    // Capture targets: (node, output slot) -> index into captured_grads
+    std::unordered_map<AutogradNode*, std::unordered_map<int, size_t>> capture_map;
+    if (capture_inputs) {
+        for (size_t i = 0; i < capture_inputs->size(); ++i) {
+            Edge e = gradient_edge((*capture_inputs)[i]);
+            if (!e.is_valid())
+                throw std::runtime_error("grad(): input does not require gradients");
+            capture_map[e.function.get()][e.input_nr] = i;
         }
-    };
-    count_refs(root.grad_fn().get());
+    }
 
-    // gradient accumulator per node
-    std::unordered_map<AutogradNode*, std::vector<Tensor>> grad_map;
-    grad_map[root.grad_fn().get()].resize(root.grad_fn()->num_inputs());
-    grad_map[root.grad_fn().get()][root.impl()->output_nr] = init_grad;
+    AutogradNode* root_node = root.grad_fn().get();
 
-    // Execution queue (highest sequence_nr first = reverse topological)
-    auto cmp = [](AutogradNode* a, AutogradNode* b) {
-        return a->sequence_nr() < b->sequence_nr();
-    };
-    std::priority_queue<AutogradNode*, std::vector<AutogradNode*>, decltype(cmp)> exec_queue(cmp);
-    exec_queue.push(root.grad_fn().get());
-
-    // Map to keep shared_ptr alive during traversal
-    std::unordered_map<AutogradNode*, NodePtr> node_refs;
-    std::queue<AutogradNode*> keeper_bfs;
-    keeper_bfs.push(root.grad_fn().get());
-    node_refs[root.grad_fn().get()] = root.grad_fn();
-    while (!keeper_bfs.empty()) {
-        auto* n = keeper_bfs.front(); keeper_bfs.pop();
-        for (auto& edge : n->next_edges()) {
-            if (!edge.is_valid()) continue;
-            if (!node_refs.count(edge.function.get())) {
-                node_refs[edge.function.get()] = edge.function;
-                keeper_bfs.push(edge.function.get());
+    // Keep every reachable node alive and count in-edges (dependencies)
+    std::unordered_map<AutogradNode*, NodePtr> alive;
+    std::unordered_map<AutogradNode*, int>     deps;
+    {
+        std::queue<AutogradNode*> bfs;
+        alive[root_node] = root.grad_fn();
+        bfs.push(root_node);
+        while (!bfs.empty()) {
+            AutogradNode* n = bfs.front(); bfs.pop();
+            for (const auto& edge : n->next_edges()) {
+                if (!edge.is_valid()) continue;
+                AutogradNode* next = edge.function.get();
+                deps[next] += 1;
+                if (alive.find(next) == alive.end()) {
+                    alive[next] = edge.function;
+                    bfs.push(next);
+                }
             }
         }
     }
 
-    std::unordered_map<AutogradNode*, bool> executed;
+    // Pending gradients per node output slot
+    std::unordered_map<AutogradNode*, std::vector<Tensor>> buffers;
+    auto buffer_for = [&](AutogradNode* n) -> std::vector<Tensor>& {
+        auto it = buffers.find(n);
+        if (it == buffers.end())
+            it = buffers.emplace(n, std::vector<Tensor>(std::max(1, n->num_outputs()))).first;
+        return it->second;
+    };
 
-    while (!exec_queue.empty()) {
-        auto* node = exec_queue.top(); exec_queue.pop();
-        if (executed[node]) continue;
-        executed[node] = true;
+    buffer_for(root_node)[root.impl()->output_nr] = seed;
 
-        // Gather input grads
-        auto& inputs = grad_map[node];
-        if (inputs.empty()) inputs.resize(node->num_inputs());
+    // Highest sequence number first keeps execution in reverse topological order
+    auto cmp = [](AutogradNode* a, AutogradNode* b) { return a->sequence_nr() < b->sequence_nr(); };
+    std::priority_queue<AutogradNode*, std::vector<AutogradNode*>, decltype(cmp)> ready(cmp);
+    ready.push(root_node);
 
-        // Zero-fill missing grads
-        for (auto& g : inputs)
-            if (!g.defined())
-                g = Tensor::zeros({1}, DType::Float32,
-                                   Device::cuda(0));
+    std::unordered_set<AutogradNode*> done;
 
-        // Execute backward
-        auto output_grads = node->apply(std::move(inputs));
+    while (!ready.empty()) {
+        AutogradNode* node = ready.top(); ready.pop();
+        if (done.count(node)) continue;
+        done.insert(node);
 
-        // Distribute output grads to next nodes
-        for (int i = 0; i < (int)node->next_edges().size(); ++i) {
-            auto& edge = node->next_edges()[i];
+        std::vector<Tensor> grad_outputs = std::move(buffer_for(node));
+        buffers.erase(node);
+
+        // No gradient ever reached this node: propagate nothing, but keep the
+        // dependency counts consistent so downstream nodes still run.
+        bool has_grad = false;
+        for (const auto& g : grad_outputs) if (g.defined()) { has_grad = true; break; }
+        if (!has_grad) {
+            for (const auto& edge : node->next_edges())
+                if (edge.is_valid() && --deps[edge.function.get()] == 0)
+                    ready.push(edge.function.get());
+            if (!retain_graph) node->release_saved();
+            continue;
+        }
+
+        std::vector<Tensor> grad_inputs = node->apply(std::move(grad_outputs));
+
+        const auto& edges = node->next_edges();
+        for (size_t i = 0; i < edges.size(); ++i) {
+            const Edge& edge = edges[i];
             if (!edge.is_valid()) continue;
-            Tensor g = (i < (int)output_grads.size()) ? output_grads[i] : Tensor();
+            AutogradNode* next = edge.function.get();
 
-            auto* next = edge.function.get();
-            if (grad_map.find(next) == grad_map.end())
-                grad_map[next].resize(next->num_inputs());
+            Tensor g = (i < grad_inputs.size()) ? grad_inputs[i] : Tensor();
+            if (g.defined()) {
+                auto cap = capture_map.find(next);
+                bool captured = false;
+                if (cap != capture_map.end()) {
+                    auto slot = cap->second.find(edge.input_nr);
+                    if (slot != cap->second.end()) {
+                        Tensor& dst = (*captured_grads)[slot->second];
+                        dst = dst.defined() ? dst.add(g) : g.clone();
+                        captured = true;
+                    }
+                }
+                // Capturing an AccumulateGrad target replaces normal accumulation
+                if (!(captured && dynamic_cast<AccumulateGrad*>(next))) {
+                    auto& buf = buffer_for(next);
+                    Tensor& slot = buf[edge.input_nr];
+                    slot = slot.defined() ? slot.add(g) : g;
+                }
+            }
 
-            auto& ng = grad_map[next][edge.input_nr];
-            if (!ng.defined()) ng = g;
-            else if (g.defined()) ng += g;
-
-            if (--ref_counts[next] == 0)
-                exec_queue.push(next);
+            if (--deps[next] == 0) ready.push(next);
         }
 
-        if (!retain_graph) {
-            // Clear saved tensors
-            inputs.clear();
-        }
+        if (!retain_graph) node->release_saved();
     }
 }
 

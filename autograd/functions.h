@@ -1,441 +1,543 @@
-﻿#pragma once
+#pragma once
+// Backward functions for every differentiable op. Each node stores just enough
+// of the forward pass to compute gradients, and is released after backward
+// unless retain_graph is set.
+#include <vector>
+#include <utility>
 #include "node.h"
 #include "../core/tensor.h"
-#include "../cuda/kernels/elementwise.cuh"
-#include "../cuda/kernels/reduction.cuh"
-#include "../cuda/kernels/matmul.cuh"
+#include "../core/internal.h"
 
 namespace novatorch {
-
-// Op structs at namespace scope so they can be used as __global__ template args
-struct MaskMulOp {
-    __device__ float operator()(float g_val, float x_val) const {
-        return g_val * (x_val > 0.f ? 1.f : 0.f);
-    }
-};
-
 namespace autograd {
 
+// Helper: undo broadcasting so a gradient matches its input's shape
+inline Tensor reduce_to(const Tensor& g, const Shape& shape) {
+    if (!g.defined()) return g;
+    if (g.shape() == shape) return g;
+    return detail::reduce_grad_to_shape(g, shape);
+}
+
 // ---------------------------------------------------------------
-// AddBackward: grad_a = grad, grad_b = alpha * grad
+// Arithmetic
 // ---------------------------------------------------------------
 class AddBackward : public AutogradNode {
 public:
-    explicit AddBackward(float alpha = 1.f)
-        : AutogradNode("AddBackward"), alpha_(alpha) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto& g = grads[0];
-        Tensor ga = g;
-        Tensor gb = (alpha_ == 1.f) ? g : g * alpha_;
+    AddBackward(Shape sa, Shape sb, float alpha)
+        : AutogradNode("AddBackward"), sa_(std::move(sa)), sb_(std::move(sb)), alpha_(alpha) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        Tensor ga = reduce_to(g[0], sa_);
+        Tensor gb = reduce_to(alpha_ == 1.f ? g[0] : g[0].mul_scalar(alpha_), sb_);
         return {ga, gb};
     }
-
 private:
+    Shape sa_, sb_;
     float alpha_;
 };
 
-// ---------------------------------------------------------------
-// MulBackward: grad_a = grad * b, grad_b = grad * a
-// ---------------------------------------------------------------
 class MulBackward : public AutogradNode {
 public:
-    MulBackward(SavedTensor a, SavedTensor b)
-        : AutogradNode("MulBackward"), a_(std::move(a)), b_(std::move(b)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto& g = grads[0];
-        return {g.mul(b_.t), g.mul(a_.t)};
+    MulBackward(const Tensor& a, const Tensor& b)
+        : AutogradNode("MulBackward"), a_(a), b_(b), sa_(a.shape()), sb_(b.shape()) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {reduce_to(g[0].mul(b_.get()), sa_),
+                reduce_to(g[0].mul(a_.get()), sb_)};
     }
-
+    void release_saved() override { a_ = SavedTensor(); b_ = SavedTensor(); }
 private:
     SavedTensor a_, b_;
+    Shape sa_, sb_;
 };
 
-// ---------------------------------------------------------------
-// DivBackward: grad_a = grad / b, grad_b = -grad * a / b^2
-// ---------------------------------------------------------------
 class DivBackward : public AutogradNode {
 public:
-    DivBackward(SavedTensor a, SavedTensor b)
-        : AutogradNode("DivBackward"), a_(std::move(a)), b_(std::move(b)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto& g = grads[0];
-        Tensor ga = g.div(b_.t);
-        Tensor gb = g.neg().mul(a_.t).div(b_.t.mul(b_.t));
-        return {ga, gb};
+    DivBackward(const Tensor& a, const Tensor& b)
+        : AutogradNode("DivBackward"), a_(a), b_(b), sa_(a.shape()), sb_(b.shape()) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        Tensor ga = g[0].div(b_.get());
+        Tensor gb = g[0].mul(a_.get()).div(b_.get().mul(b_.get())).neg();
+        return {reduce_to(ga, sa_), reduce_to(gb, sb_)};
     }
-
+    void release_saved() override { a_ = SavedTensor(); b_ = SavedTensor(); }
 private:
     SavedTensor a_, b_;
+    Shape sa_, sb_;
 };
 
-// ---------------------------------------------------------------
-// PowBackward: grad_a = exp * a^(exp-1) * grad
-// ---------------------------------------------------------------
-class PowBackward : public AutogradNode {
+class MaximumBackward : public AutogradNode {
 public:
-    PowBackward(SavedTensor a, float exp)
-        : AutogradNode("PowBackward"), a_(std::move(a)), exp_(exp) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto& g = grads[0];
-        return {g.mul(a_.t.pow(exp_ - 1.f) * exp_)};
+    MaximumBackward(const Tensor& a, const Tensor& b, bool is_min)
+        : AutogradNode(is_min ? "MinimumBackward" : "MaximumBackward"),
+          a_(a), b_(b), sa_(a.shape()), sb_(b.shape()), is_min_(is_min) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        // mask = 1 where a wins (ties go to a)
+        Tensor diff = a_.get().sub(b_.get());
+        Tensor mask = is_min_ ? diff.le(0.f) : diff.ge(0.f);
+        Tensor ga = g[0].mul(mask);
+        Tensor gb = g[0].mul(mask.rsub(1.f));
+        return {reduce_to(ga, sa_), reduce_to(gb, sb_)};
     }
-
+    void release_saved() override { a_ = SavedTensor(); b_ = SavedTensor(); }
 private:
-    SavedTensor a_;
-    float exp_;
+    SavedTensor a_, b_;
+    Shape sa_, sb_;
+    bool is_min_;
 };
 
-// ---------------------------------------------------------------
-// SqrtBackward: grad_a = grad / (2 * sqrt(a))
-// ---------------------------------------------------------------
-class SqrtBackward : public AutogradNode {
+class ScalarMulBackward : public AutogradNode {
 public:
-    explicit SqrtBackward(SavedTensor out)
-        : AutogradNode("SqrtBackward"), out_(std::move(out)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        return {grads[0].div(out_.t * 2.f)};
-    }
-    SavedTensor out_;
+    explicit ScalarMulBackward(float s) : AutogradNode("ScalarMulBackward"), s_(s) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0].mul_scalar(s_)}; }
+private:
+    float s_;
 };
 
-// ---------------------------------------------------------------
-// ExpBackward: grad_a = grad * exp(a) = grad * output
-// ---------------------------------------------------------------
-class ExpBackward : public AutogradNode {
+class IdentityBackward : public AutogradNode {
 public:
-    explicit ExpBackward(SavedTensor out)
-        : AutogradNode("ExpBackward"), out_(std::move(out)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        return {grads[0].mul(out_.t)};
-    }
-    SavedTensor out_;
+    explicit IdentityBackward(const char* name = "IdentityBackward") : AutogradNode(name) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0]}; }
 };
 
-// ---------------------------------------------------------------
-// LogBackward: grad_a = grad / a
-// ---------------------------------------------------------------
-class LogBackward : public AutogradNode {
-public:
-    explicit LogBackward(SavedTensor a)
-        : AutogradNode("LogBackward"), a_(std::move(a)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        return {grads[0].div(a_.t)};
-    }
-    SavedTensor a_;
-};
-
-// ---------------------------------------------------------------
-// NegBackward: grad_a = -grad
-// ---------------------------------------------------------------
 class NegBackward : public AutogradNode {
 public:
     NegBackward() : AutogradNode("NegBackward") {}
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        return {grads[0].neg()};
-    }
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0].neg()}; }
 };
 
 // ---------------------------------------------------------------
-// MatMulBackward: dA = dC * B^T, dB = A^T * dC
+// Unary math
 // ---------------------------------------------------------------
-class MatMulBackward : public AutogradNode {
+class PowBackward : public AutogradNode {
 public:
-    MatMulBackward(SavedTensor a, SavedTensor b)
-        : AutogradNode("MatMulBackward"), a_(std::move(a)), b_(std::move(b)) {}
+    PowBackward(const Tensor& x, float e) : AutogradNode("PowBackward"), x_(x), e_(e) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {g[0].mul(x_.get().pow(e_ - 1.f).mul_scalar(e_))};
+    }
+    void release_saved() override { x_ = SavedTensor(); }
+private:
+    SavedTensor x_;
+    float e_;
+};
 
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto& g = grads[0];
-        Tensor da = g.matmul(b_.t.transpose(0, 1));
-        Tensor db = a_.t.transpose(0, 1).matmul(g);
+class SqrtBackward : public AutogradNode {
+public:
+    explicit SqrtBackward(const Tensor& out) : AutogradNode("SqrtBackward"), out_(out) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {g[0].div(out_.get().mul_scalar(2.f))};
+    }
+    void release_saved() override { out_ = SavedTensor(); }
+private:
+    SavedTensor out_;
+};
+
+class RsqrtBackward : public AutogradNode {
+public:
+    explicit RsqrtBackward(const Tensor& out) : AutogradNode("RsqrtBackward"), out_(out) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        // d/dx x^-1/2 = -1/2 * out^3
+        Tensor o = out_.get();
+        return {g[0].mul(o.mul(o).mul(o)).mul_scalar(-0.5f)};
+    }
+    void release_saved() override { out_ = SavedTensor(); }
+private:
+    SavedTensor out_;
+};
+
+class ExpBackward : public AutogradNode {
+public:
+    explicit ExpBackward(const Tensor& out) : AutogradNode("ExpBackward"), out_(out) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0].mul(out_.get())}; }
+    void release_saved() override { out_ = SavedTensor(); }
+private:
+    SavedTensor out_;
+};
+
+class LogBackward : public AutogradNode {
+public:
+    explicit LogBackward(const Tensor& x) : AutogradNode("LogBackward"), x_(x) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0].div(x_.get())}; }
+    void release_saved() override { x_ = SavedTensor(); }
+private:
+    SavedTensor x_;
+};
+
+class AbsBackward : public AutogradNode {
+public:
+    explicit AbsBackward(const Tensor& x) : AutogradNode("AbsBackward"), x_(x) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0].mul(x_.get().sign())}; }
+    void release_saved() override { x_ = SavedTensor(); }
+private:
+    SavedTensor x_;
+};
+
+class ReciprocalBackward : public AutogradNode {
+public:
+    explicit ReciprocalBackward(const Tensor& out) : AutogradNode("ReciprocalBackward"), out_(out) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        Tensor o = out_.get();
+        return {g[0].mul(o).mul(o).neg()};
+    }
+    void release_saved() override { out_ = SavedTensor(); }
+private:
+    SavedTensor out_;
+};
+
+class ClampBackward : public AutogradNode {
+public:
+    ClampBackward(const Tensor& x, float lo, float hi)
+        : AutogradNode("ClampBackward"), x_(x), lo_(lo), hi_(hi) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::clamp_backward(g[0], x_.get(), lo_, hi_)};
+    }
+    void release_saved() override { x_ = SavedTensor(); }
+private:
+    SavedTensor x_;
+    float lo_, hi_;
+};
+
+// ---------------------------------------------------------------
+// Matrix products
+// ---------------------------------------------------------------
+class MatmulBackward : public AutogradNode {
+public:
+    MatmulBackward(const Tensor& a, const Tensor& b)
+        : AutogradNode("MatmulBackward"), a_(a), b_(b) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        // C = A[M,K] @ B[K,N];  dA = dC @ B^T ; dB = A^T @ dC
+        Tensor da = g[0].matmul(b_.get().transpose(0, 1));
+        Tensor db = a_.get().transpose(0, 1).matmul(g[0]);
         return {da, db};
     }
-
+    void release_saved() override { a_ = SavedTensor(); b_ = SavedTensor(); }
 private:
     SavedTensor a_, b_;
 };
 
-// ---------------------------------------------------------------
-// BmmBackward: batched matmul gradients
-// ---------------------------------------------------------------
 class BmmBackward : public AutogradNode {
 public:
-    BmmBackward(SavedTensor a, SavedTensor b)
-        : AutogradNode("BmmBackward"), a_(std::move(a)), b_(std::move(b)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto& g = grads[0];
-        Tensor da = g.bmm(b_.t.permute({0,2,1}));
-        Tensor db = a_.t.permute({0,2,1}).bmm(g);
-        return {da, db};
+    BmmBackward(const Tensor& a, const Tensor& b)
+        : AutogradNode("BmmBackward"), a_(a), b_(b), sa_(a.shape()), sb_(b.shape()) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        Tensor da = g[0].bmm(b_.get().transpose(1, 2));
+        Tensor db = a_.get().transpose(1, 2).bmm(g[0]);
+        return {reduce_to(da, sa_), reduce_to(db, sb_)};
     }
+    void release_saved() override { a_ = SavedTensor(); b_ = SavedTensor(); }
+private:
     SavedTensor a_, b_;
+    Shape sa_, sb_;
 };
 
 // ---------------------------------------------------------------
-// SumBackward: grad broadcasts back to input shape
-// ---------------------------------------------------------------
-class SumBackward : public AutogradNode {
-public:
-    SumBackward(Shape input_shape, int dim, bool keepdim)
-        : AutogradNode("SumBackward"),
-          input_shape_(std::move(input_shape)),
-          dim_(dim), keepdim_(keepdim) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        Tensor g = grads[0];
-        if (!keepdim_ && dim_ >= 0) g = g.unsqueeze(dim_);
-        return {g.expand(input_shape_)};
-    }
-    Shape input_shape_;
-    int dim_;
-    bool keepdim_;
-};
-
-// ---------------------------------------------------------------
-// MeanBackward
-// ---------------------------------------------------------------
-class MeanBackward : public AutogradNode {
-public:
-    MeanBackward(Shape input_shape, int dim, bool keepdim)
-        : AutogradNode("MeanBackward"),
-          input_shape_(std::move(input_shape)),
-          dim_(dim), keepdim_(keepdim) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        Tensor g = grads[0];
-        int64_t n = 1;
-        if (dim_ < 0) {
-            for (auto s : input_shape_) n *= s;
-        } else {
-            n = input_shape_[dim_];
-        }
-        if (!keepdim_ && dim_ >= 0) g = g.unsqueeze(dim_);
-        return {g.expand(input_shape_) * (1.f / (float)n)};
-    }
-    Shape input_shape_;
-    int dim_;
-    bool keepdim_;
-};
-
-// ---------------------------------------------------------------
-// ReshapeBackward: just reshape grad back
+// Shape / view ops
 // ---------------------------------------------------------------
 class ReshapeBackward : public AutogradNode {
 public:
-    explicit ReshapeBackward(Shape original_shape)
-        : AutogradNode("ReshapeBackward"), original_shape_(std::move(original_shape)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        return {grads[0].reshape(original_shape_)};
-    }
-    Shape original_shape_;
+    explicit ReshapeBackward(Shape orig) : AutogradNode("ReshapeBackward"), orig_(std::move(orig)) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0].reshape(orig_)}; }
+private:
+    Shape orig_;
 };
 
-// ---------------------------------------------------------------
-// TransposeBackward
-// ---------------------------------------------------------------
 class TransposeBackward : public AutogradNode {
 public:
-    TransposeBackward(int d0, int d1)
-        : AutogradNode("TransposeBackward"), d0_(d0), d1_(d1) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        return {grads[0].transpose(d0_, d1_)};
-    }
+    TransposeBackward(int d0, int d1) : AutogradNode("TransposeBackward"), d0_(d0), d1_(d1) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0].transpose(d0_, d1_)}; }
+private:
     int d0_, d1_;
 };
 
-// ---------------------------------------------------------------
-// PermuteBackward
-// ---------------------------------------------------------------
 class PermuteBackward : public AutogradNode {
 public:
     explicit PermuteBackward(std::vector<int> dims)
         : AutogradNode("PermuteBackward"), dims_(std::move(dims)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        // Inverse permutation
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
         std::vector<int> inv(dims_.size());
-        for (int i = 0; i < (int)dims_.size(); ++i) inv[dims_[i]] = i;
-        return {grads[0].permute(inv)};
+        for (int i = 0; i < static_cast<int>(dims_.size()); ++i) inv[dims_[i]] = i;
+        return {g[0].permute(inv)};
     }
+private:
     std::vector<int> dims_;
 };
 
-// ---------------------------------------------------------------
-// UnsqueezeBackward
-// ---------------------------------------------------------------
-class UnsqueezeBackward : public AutogradNode {
+class ExpandBackward : public AutogradNode {
 public:
-    explicit UnsqueezeBackward(int dim) : AutogradNode("UnsqueezeBackward"), dim_(dim) {}
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        return {grads[0].squeeze(dim_)};
-    }
-    int dim_;
+    explicit ExpandBackward(Shape orig) : AutogradNode("ExpandBackward"), orig_(std::move(orig)) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {reduce_to(g[0], orig_)}; }
+private:
+    Shape orig_;
 };
 
-// ---------------------------------------------------------------
-// SqueezeBackward
-// ---------------------------------------------------------------
-class SqueezeBackward : public AutogradNode {
+class SliceBackward : public AutogradNode {
 public:
-    SqueezeBackward(Shape orig, int dim)
-        : AutogradNode("SqueezeBackward"), orig_(std::move(orig)), dim_(dim) {}
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        return {grads[0].reshape(orig_)};
+    SliceBackward(Shape orig, int dim, int64_t start, int64_t end, int64_t step)
+        : AutogradNode("SliceBackward"), orig_(std::move(orig)),
+          dim_(dim), start_(start), end_(end), step_(step) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        Tensor gi = Tensor::zeros(orig_, g[0].dtype(), g[0].device());
+        Tensor view = gi.slice(dim_, start_, end_, step_);
+        detail::scatter_into_view(view, g[0]);
+        return {gi};
     }
+private:
     Shape orig_;
     int dim_;
+    int64_t start_, end_, step_;
 };
 
-// ---------------------------------------------------------------
-// ReLUBackward: grad * (x > 0)
-// ---------------------------------------------------------------
-class ReLUBackward : public AutogradNode {
-public:
-    explicit ReLUBackward(SavedTensor input)
-        : AutogradNode("ReLUBackward"), input_(std::move(input)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        // mask = input > 0
-        auto mask = input_.t.clamp(0.f, 1e30f).clamp(-0.f, 1.f);  // approximate
-        // Proper mask kernel
-        auto& g = grads[0];
-        int64_t n = g.numel();
-        auto out = Tensor::empty(g.shape(), g.dtype(), g.device());
-        // d/dx relu(x) = 1 if x > 0 else 0
-        if (g.device().is_cuda() && g.dtype() == DType::Float32) {
-            // mask where input > 0
-            kernels::elementwise_binary_kernel<float, MaskMulOp>
-                <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-                out.data<float>(), g.data<float>(), input_.t.data<float>(), n,
-                MaskMulOp{});
-        }
-        return {out};
-    }
-    SavedTensor input_;
-};
-
-// ---------------------------------------------------------------
-// SigmoidBackward: grad * sigmoid(x) * (1 - sigmoid(x)) = grad * out * (1 - out)
-// ---------------------------------------------------------------
-class SigmoidBackward : public AutogradNode {
-public:
-    explicit SigmoidBackward(SavedTensor out)
-        : AutogradNode("SigmoidBackward"), out_(std::move(out)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto one_minus = Tensor::ones(out_.t.shape(), out_.t.dtype(), out_.t.device());
-        auto sigmoid_grad = out_.t.mul(one_minus - out_.t);
-        return {grads[0].mul(sigmoid_grad)};
-    }
-    SavedTensor out_;
-};
-
-// ---------------------------------------------------------------
-// TanhBackward: grad * (1 - tanh(x)^2) = grad * (1 - out^2)
-// ---------------------------------------------------------------
-class TanhBackward : public AutogradNode {
-public:
-    explicit TanhBackward(SavedTensor out)
-        : AutogradNode("TanhBackward"), out_(std::move(out)) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto ones = Tensor::ones(out_.t.shape(), out_.t.dtype(), out_.t.device());
-        return {grads[0].mul(ones - out_.t.mul(out_.t))};
-    }
-    SavedTensor out_;
-};
-
-// ---------------------------------------------------------------
-// SoftmaxBackward: Jacobian of softmax
-// ---------------------------------------------------------------
-class SoftmaxBackward : public AutogradNode {
-public:
-    SoftmaxBackward(SavedTensor out, int dim)
-        : AutogradNode("SoftmaxBackward"), out_(std::move(out)), dim_(dim) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        auto& s   = out_.t;
-        auto& g   = grads[0];
-        // grad_in = s * (g - (g * s).sum(dim, keepdim=true))
-        auto gs   = g.mul(s).sum(dim_, true);
-        return {s.mul(g - gs.expand(g.shape()))};
-    }
-    SavedTensor out_;
-    int dim_;
-};
-
-// ---------------------------------------------------------------
-// LayerNormBackward
-// ---------------------------------------------------------------
-class LayerNormBackward : public AutogradNode {
-public:
-    LayerNormBackward(SavedTensor input, SavedTensor gamma, Shape norm_shape, float eps)
-        : AutogradNode("LayerNormBackward"),
-          input_(std::move(input)), gamma_(std::move(gamma)),
-          norm_shape_(std::move(norm_shape)), eps_(eps) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        // Simplified: full impl would need mean/var saved from forward
-        auto& g = grads[0];
-        Tensor d_input = g.mul(gamma_.t);
-        Tensor d_gamma = (g.mul(input_.t)).sum(0);
-        Tensor d_beta  = g.sum(0);
-        return {d_input, d_gamma, d_beta};
-    }
-    SavedTensor input_, gamma_;
-    Shape norm_shape_;
-    float eps_;
-};
-
-// ---------------------------------------------------------------
-// CatBackward: split gradient back
-// ---------------------------------------------------------------
 class CatBackward : public AutogradNode {
 public:
     CatBackward(std::vector<int64_t> sizes, int dim)
         : AutogradNode("CatBackward"), sizes_(std::move(sizes)), dim_(dim) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        std::vector<Tensor> result;
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        std::vector<Tensor> out;
+        out.reserve(sizes_.size());
         int64_t offset = 0;
-        for (auto sz : sizes_) {
-            result.push_back(grads[0].narrow(dim_, offset, sz));
+        for (int64_t sz : sizes_) {
+            out.push_back(g[0].narrow(dim_, offset, sz).contiguous());
             offset += sz;
         }
-        return result;
+        return out;
     }
+private:
     std::vector<int64_t> sizes_;
     int dim_;
 };
 
+class IndexSelectBackward : public AutogradNode {
+public:
+    IndexSelectBackward(Shape input_shape, int dim, const Tensor& index)
+        : AutogradNode("IndexSelectBackward"),
+          input_shape_(std::move(input_shape)), dim_(dim), index_(index) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::index_select_backward(g[0], dim_, index_.get(), input_shape_)};
+    }
+private:
+    Shape input_shape_;
+    int dim_;
+    SavedTensor index_;
+};
+
 // ---------------------------------------------------------------
-// EmbeddingBackward: scatter gradients back to weight matrix
+// Reductions
+// ---------------------------------------------------------------
+class SumBackward : public AutogradNode {
+public:
+    SumBackward(Shape input_shape, int dim, bool keepdim)
+        : AutogradNode("SumBackward"), input_shape_(std::move(input_shape)),
+          dim_(dim), keepdim_(keepdim) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::expand_dim_grad(g[0], input_shape_, dim_, 1.f)};
+    }
+private:
+    Shape input_shape_;
+    int dim_;
+    bool keepdim_;
+};
+
+class MeanBackward : public AutogradNode {
+public:
+    MeanBackward(Shape input_shape, int dim, bool keepdim)
+        : AutogradNode("MeanBackward"), input_shape_(std::move(input_shape)),
+          dim_(dim), keepdim_(keepdim) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        int64_t n = (dim_ < 0) ? numel_of(input_shape_)
+                               : input_shape_[normalize_dim(dim_, (int64_t)input_shape_.size())];
+        return {detail::expand_dim_grad(g[0], input_shape_, dim_, 1.f / static_cast<float>(n))};
+    }
+private:
+    Shape input_shape_;
+    int dim_;
+    bool keepdim_;
+};
+
+class MaxMinBackward : public AutogradNode {
+public:
+    MaxMinBackward(Shape input_shape, int dim, const Tensor& arg)
+        : AutogradNode("MaxMinBackward"), input_shape_(std::move(input_shape)),
+          dim_(dim), arg_(arg) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::scatter_dim_grad(g[0], arg_.get(), input_shape_, dim_)};
+    }
+private:
+    Shape input_shape_;
+    int dim_;
+    SavedTensor arg_;
+};
+
+// ---------------------------------------------------------------
+// Activations
+// ---------------------------------------------------------------
+class ReluBackward : public AutogradNode {
+public:
+    explicit ReluBackward(const Tensor& x) : AutogradNode("ReluBackward"), x_(x) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::relu_backward(g[0], x_.get())};
+    }
+    void release_saved() override { x_ = SavedTensor(); }
+private:
+    SavedTensor x_;
+};
+
+class GeluBackward : public AutogradNode {
+public:
+    explicit GeluBackward(const Tensor& x) : AutogradNode("GeluBackward"), x_(x) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::gelu_backward(g[0], x_.get())};
+    }
+    void release_saved() override { x_ = SavedTensor(); }
+private:
+    SavedTensor x_;
+};
+
+class SiluBackward : public AutogradNode {
+public:
+    explicit SiluBackward(const Tensor& x) : AutogradNode("SiluBackward"), x_(x) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::silu_backward(g[0], x_.get())};
+    }
+    void release_saved() override { x_ = SavedTensor(); }
+private:
+    SavedTensor x_;
+};
+
+class LeakyReluBackward : public AutogradNode {
+public:
+    LeakyReluBackward(const Tensor& x, float slope)
+        : AutogradNode("LeakyReluBackward"), x_(x), slope_(slope) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::leaky_relu_backward(g[0], x_.get(), slope_)};
+    }
+    void release_saved() override { x_ = SavedTensor(); }
+private:
+    SavedTensor x_;
+    float slope_;
+};
+
+class SigmoidBackward : public AutogradNode {
+public:
+    explicit SigmoidBackward(const Tensor& out) : AutogradNode("SigmoidBackward"), out_(out) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        Tensor s = out_.get();
+        return {g[0].mul(s.mul(s.rsub(1.f)))};
+    }
+    void release_saved() override { out_ = SavedTensor(); }
+private:
+    SavedTensor out_;
+};
+
+class TanhBackward : public AutogradNode {
+public:
+    explicit TanhBackward(const Tensor& out) : AutogradNode("TanhBackward"), out_(out) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        Tensor t = out_.get();
+        return {g[0].mul(t.mul(t).rsub(1.f))};
+    }
+    void release_saved() override { out_ = SavedTensor(); }
+private:
+    SavedTensor out_;
+};
+
+class SoftmaxBackward : public AutogradNode {
+public:
+    SoftmaxBackward(const Tensor& out, int dim, bool log_mode)
+        : AutogradNode(log_mode ? "LogSoftmaxBackward" : "SoftmaxBackward"),
+          out_(out), dim_(dim), log_mode_(log_mode) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::softmax_backward(g[0], out_.get(), dim_, log_mode_)};
+    }
+    void release_saved() override { out_ = SavedTensor(); }
+private:
+    SavedTensor out_;
+    int dim_;
+    bool log_mode_;
+};
+
+class DropoutBackward : public AutogradNode {
+public:
+    explicit DropoutBackward(const Tensor& mask) : AutogradNode("DropoutBackward"), mask_(mask) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override { return {g[0].mul(mask_.get())}; }
+    void release_saved() override { mask_ = SavedTensor(); }
+private:
+    SavedTensor mask_;
+};
+
+// ---------------------------------------------------------------
+// Layers
 // ---------------------------------------------------------------
 class EmbeddingBackward : public AutogradNode {
 public:
-    EmbeddingBackward(SavedTensor indices, int num_embeddings, int embedding_dim)
-        : AutogradNode("EmbeddingBackward"),
-          indices_(std::move(indices)),
-          num_embeddings_(num_embeddings), embedding_dim_(embedding_dim) {}
-
-    std::vector<Tensor> apply(std::vector<Tensor>&& grads) override {
-        // Sparse gradient accumulation (simplified dense version)
-        auto dW = Tensor::zeros({num_embeddings_, embedding_dim_},
-                                 DType::Float32, grads[0].device());
-        // Would use scatter_add kernel in full impl
-        return {dW};
+    EmbeddingBackward(const Tensor& indices, int64_t num_rows, int padding_idx)
+        : AutogradNode("EmbeddingBackward"), indices_(indices),
+          num_rows_(num_rows), padding_idx_(padding_idx) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::embedding_backward(g[0], indices_.get(), num_rows_, padding_idx_)};
     }
+    void release_saved() override { indices_ = SavedTensor(); }
+private:
     SavedTensor indices_;
-    int num_embeddings_, embedding_dim_;
+    int64_t num_rows_;
+    int padding_idx_;
+};
+
+class Im2ColBackward : public AutogradNode {
+public:
+    Im2ColBackward(Shape input_shape, int KH, int KW, int sh, int sw,
+                   int ph, int pw, int dh, int dw, int OH, int OW)
+        : AutogradNode("Im2ColBackward"), input_shape_(std::move(input_shape)),
+          KH_(KH), KW_(KW), sh_(sh), sw_(sw), ph_(ph), pw_(pw), dh_(dh), dw_(dw),
+          OH_(OH), OW_(OW) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::col2im(g[0], input_shape_, KH_, KW_, sh_, sw_, ph_, pw_, dh_, dw_, OH_, OW_)};
+    }
+private:
+    Shape input_shape_;
+    int KH_, KW_, sh_, sw_, ph_, pw_, dh_, dw_, OH_, OW_;
+};
+
+class MaxPool2dBackward : public AutogradNode {
+public:
+    MaxPool2dBackward(const Tensor& argmax, Shape input_shape)
+        : AutogradNode("MaxPool2dBackward"), argmax_(argmax), input_shape_(std::move(input_shape)) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::max_pool2d_backward(g[0], argmax_.get(), input_shape_)};
+    }
+    void release_saved() override { argmax_ = SavedTensor(); }
+private:
+    SavedTensor argmax_;
+    Shape input_shape_;
+};
+
+class AvgPool2dBackward : public AutogradNode {
+public:
+    AvgPool2dBackward(Shape input_shape, int KH, int KW, int sh, int sw, int ph, int pw)
+        : AutogradNode("AvgPool2dBackward"), input_shape_(std::move(input_shape)),
+          KH_(KH), KW_(KW), sh_(sh), sw_(sw), ph_(ph), pw_(pw) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::avg_pool2d_backward(g[0], input_shape_, KH_, KW_, sh_, sw_, ph_, pw_)};
+    }
+private:
+    Shape input_shape_;
+    int KH_, KW_, sh_, sw_, ph_, pw_;
+};
+
+class NllLossBackward : public AutogradNode {
+public:
+    NllLossBackward(const Tensor& targets, Shape lp_shape, int ignore_index,
+                    float label_smoothing, float norm)
+        : AutogradNode("NllLossBackward"), targets_(targets), lp_shape_(std::move(lp_shape)),
+          ignore_index_(ignore_index), label_smoothing_(label_smoothing), norm_(norm) {}
+    std::vector<Tensor> apply(std::vector<Tensor>&& g) override {
+        return {detail::nll_loss_backward(g[0], targets_.get(), lp_shape_,
+                                          ignore_index_, label_smoothing_, norm_)};
+    }
+    void release_saved() override { targets_ = SavedTensor(); }
+private:
+    SavedTensor targets_;
+    Shape lp_shape_;
+    int   ignore_index_;
+    float label_smoothing_;
+    float norm_;
 };
 
 } // namespace autograd

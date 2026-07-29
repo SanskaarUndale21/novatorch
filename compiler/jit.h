@@ -14,6 +14,8 @@
 #include <memory>
 #include <stdexcept>
 #include <sstream>
+#include <algorithm>
+#include <cctype>
 #include <nvrtc.h>
 #include <cuda.h>
 #include "../core/tensor.h"
@@ -119,7 +121,9 @@ private:
     std::string read_ident() {
         skip_ws();
         std::string id;
-        while (pos_ < src_.size() && (std::isalnum(src_[pos_]) || src_[pos_] == '_'))
+        while (pos_ < src_.size() &&
+               (std::isalnum(static_cast<unsigned char>(src_[pos_])) ||
+                src_[pos_] == '_' || src_[pos_] == '.'))
             id += src_[pos_++];
         return id;
     }
@@ -319,9 +323,11 @@ public:
         NVRTC_CHECK(nvrtcCreateProgram(&prog, src.c_str(), (kernel_name + ".cu").c_str(),
                                         0, nullptr, nullptr));
 
-        const char* opts[] = {"--gpu-architecture=compute_75",
-                               "-default-device",
-                               "--std=c++17"};
+        // Compile straight to SASS for this device (sm_XX rather than
+        // compute_XX). Loading a cubin skips the driver's PTX JIT, which
+        // otherwise rejects PTX emitted by a toolkit newer than the driver.
+        std::string arch = "--gpu-architecture=sm_" + std::to_string(device_arch());
+        const char* opts[] = {arch.c_str(), "-default-device", "--std=c++17"};
         nvrtcResult r = nvrtcCompileProgram(prog, 3, opts);
         if (r != NVRTC_SUCCESS) {
             size_t log_size;
@@ -332,16 +338,23 @@ public:
             throw std::runtime_error("NVRTC compile error:\n" + log + "\nSource:\n" + src);
         }
 
-        // Get PTX
-        size_t ptx_size;
-        NVRTC_CHECK(nvrtcGetPTXSize(prog, &ptx_size));
-        std::string ptx(ptx_size, '\0');
-        NVRTC_CHECK(nvrtcGetPTX(prog, ptx.data()));
+        // Prefer the cubin; fall back to PTX if this NVRTC cannot produce one
+        std::string image;
+        size_t cubin_size = 0;
+        if (nvrtcGetCUBINSize(prog, &cubin_size) == NVRTC_SUCCESS && cubin_size > 0) {
+            image.resize(cubin_size);
+            NVRTC_CHECK(nvrtcGetCUBIN(prog, image.data()));
+        } else {
+            size_t ptx_size = 0;
+            NVRTC_CHECK(nvrtcGetPTXSize(prog, &ptx_size));
+            image.resize(ptx_size);
+            NVRTC_CHECK(nvrtcGetPTX(prog, image.data()));
+        }
         nvrtcDestroyProgram(&prog);
 
-        // Load into CUDA driver
+        // Load into the CUDA driver
         CUmodule mod;
-        CU_CHECK(cuModuleLoadDataEx(&mod, ptx.c_str(), 0, nullptr, nullptr));
+        CU_CHECK(cuModuleLoadDataEx(&mod, image.data(), 0, nullptr, nullptr));
 
         CUfunction func;
         CU_CHECK(cuModuleGetFunction(&func, mod, kernel_name.c_str()));
@@ -352,48 +365,77 @@ public:
         return kernel;
     }
 
-    // Convenience: compile and execute immediately
+    // Compile (or reuse) the kernel and run it over the given tensors.
+    // All inputs must be float32, contiguous, on the same device and the same
+    // shape. The result is a fresh tensor; JIT kernels are not differentiable.
     Tensor execute(const std::string& expr,
                    const std::unordered_map<std::string, Tensor>& inputs) {
+        if (inputs.empty()) throw std::runtime_error("jit: no input tensors given");
         auto kernel = compile(expr);
 
-        // Get output shape from first input
-        Tensor out;
-        int64_t n = 0;
-        for (auto& [name, t] : inputs) {
-            if (!out.defined()) out = Tensor::empty(t.shape(), t.dtype(), t.device());
-            n = t.numel();
-            break;
+        const Tensor& first = inputs.begin()->second;
+        int64_t n = first.numel();
+        for (const auto& [name, t] : inputs) {
+            if (t.dtype() != DType::Float32)
+                throw std::runtime_error("jit: '" + name + "' must be float32");
+            if (!t.is_cuda())
+                throw std::runtime_error("jit: '" + name + "' must live on the GPU");
+            if (!t.is_contiguous())
+                throw std::runtime_error("jit: '" + name + "' must be contiguous");
+            if (t.numel() != n)
+                throw std::runtime_error("jit: all inputs must have the same element count");
         }
 
+        Tensor out = Tensor::empty(first.shape(), first.dtype(), first.device());
         std::vector<const float*> args;
-        for (auto& name : kernel->arg_names())
-            args.push_back(inputs.at(name).data<float>());
+        for (const auto& name : kernel->arg_names()) {
+            auto it = inputs.find(name);
+            if (it == inputs.end())
+                throw std::runtime_error("jit: missing input tensor '" + name + "'");
+            args.push_back(it->second.data<float>());
+        }
 
         kernel->launch(out.data<float>(), args, n);
         CUDA_CHECK(cudaDeviceSynchronize());
         return out;
     }
 
+    void clear_cache() {
+        cache_.clear();
+        for (CUmodule m : modules_) cuModuleUnload(m);
+        modules_.clear();
+    }
+
+    size_t cache_size() const { return cache_.size(); }
+
 private:
     JITCompiler() {
         cuInit(0);
         CUdevice dev; cuDeviceGet(&dev, 0);
         CUcontext ctx; cuDevicePrimaryCtxRetain(&ctx, dev);
+        cuCtxSetCurrent(ctx);
+    }
+
+    static int device_arch() {
+        int dev = 0, major = 8, minor = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        return major * 10 + minor;
     }
 
     static std::string make_kernel_name(const std::string& expr) {
-        std::string name = "titan_jit_";
+        std::string name = "novatorch_jit_";
         for (char c : expr)
-            name += std::isalnum(c) ? c : '_';
+            name += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
         return name;
     }
 
     std::string build_source(const std::string& compute,
                                const std::vector<std::string>& vars,
                                const std::string& kernel_name) {
+        // NVRTC has no standard headers: the math intrinsics are built in.
         std::ostringstream src;
-        src << "#include <math.h>\n\n";
         src << "extern \"C\" __global__ void " << kernel_name << "(\n";
         src << "    float* out";
         for (auto& v : vars) src << ", const float* " << v;

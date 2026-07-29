@@ -21,8 +21,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Change to match your GPU or use auto-detection below
 # -----------------------------------------------------------------------
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    # Auto-detect: build for compute 75+ (Turing and newer)
-    set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90)
+    # "native" builds only for the GPU in this machine, which keeps compile
+    # times down. Pass -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" for a
+    # portable build.
+    set(CMAKE_CUDA_ARCHITECTURES native)
 endif()
 
 # -----------------------------------------------------------------------
@@ -31,14 +33,29 @@ endif()
 find_package(CUDAToolkit REQUIRED)
 find_package(Python3     REQUIRED COMPONENTS Interpreter Development)
 
-# pybind11 - try find_package first, fall back to fetch
+# pybind11: prefer the copy installed in the active interpreter, then any
+# system package, and only fetch it as a last resort.
+if(NOT DEFINED pybind11_DIR)
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" -m pybind11 --cmakedir
+        OUTPUT_VARIABLE _pybind11_dir
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _pybind11_result)
+    if(_pybind11_result EQUAL 0 AND EXISTS "${_pybind11_dir}")
+        set(pybind11_DIR "${_pybind11_dir}")
+        message(STATUS "Using pybind11 from ${pybind11_DIR}")
+    endif()
+endif()
+
 find_package(pybind11 CONFIG QUIET)
 if(NOT pybind11_FOUND)
+    message(STATUS "pybind11 not found, fetching it")
     include(FetchContent)
     FetchContent_Declare(
         pybind11
         GIT_REPOSITORY https://github.com/pybind/pybind11.git
-        GIT_TAG        v2.11.1
+        GIT_TAG        v2.13.6   # earlier tags do not configure under CMake 4
     )
     FetchContent_MakeAvailable(pybind11)
 endif()
@@ -53,10 +70,13 @@ endif()
 # -----------------------------------------------------------------------
 # Compiler flags
 # -----------------------------------------------------------------------
-set(CMAKE_CXX_FLAGS_RELEASE  "-O3 -march=native")
-set(CMAKE_CUDA_FLAGS         "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr --expt-extended-lambda -lineinfo")
-set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
-set(CMAKE_CUDA_FLAGS_DEBUG   "-G -g")
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr --expt-extended-lambda -lineinfo")
+
+if(NOT MSVC)
+    set(CMAKE_CXX_FLAGS_RELEASE  "-O3 -march=native")
+    set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
+    set(CMAKE_CUDA_FLAGS_DEBUG   "-G -g")
+endif()
 
 if(MSVC)
     # CXX-only flags
@@ -79,6 +99,9 @@ endif()
 # -----------------------------------------------------------------------
 set(novatorch_cuda_SOURCES
     core/tensor.cu
+    core/ops.cu
+    core/functional.cu
+    nn/optimizers/optimizer.cu
     autograd/engine.cpp
 )
 

@@ -1,37 +1,40 @@
-﻿"""Python-level JIT CUDA kernel compiler utilities."""
-import contextlib
+"""JIT-compiled fused elementwise kernels.
 
-try:
-    from . import _novatorch_C as _C
+An expression string is parsed into an AST, lowered to CUDA C, compiled with
+NVRTC and cached by expression text:
 
-    def execute(expr: str, **inputs):
-        """Execute a fused JIT kernel expression with named tensor inputs.
+    out = nt.jit.execute("relu(add(mul(x, w), b))", x=x, w=w, b=b)
 
-        Example:
-            out = tc.jit.execute("relu(add(x, b))", x=x, b=b)
-        """
+Supported calls: add, sub, mul, div, max, min (binary) and
+relu, gelu, silu, sigmoid, tanh, exp, log, sqrt, abs, neg (unary).
+All inputs must be float32, contiguous, on the GPU and the same size.
+JIT kernels run forward only: they do not build an autograd graph.
+"""
+from . import _novatorch_C as _C
+
+__all__ = ["execute", "compile", "clear_cache", "compiler"]
+
+
+def compiler():
+    """The process-wide JIT compiler instance."""
+    return _C.JITCompiler.instance()
+
+
+def execute(expr: str, **inputs):
+    """Compile (or reuse) `expr` and run it over the named tensors."""
+    return _C.JITCompiler.instance().execute(expr, inputs)
+
+
+def compile(expr: str):
+    """Return a callable that evaluates `expr` for the given named tensors."""
+    def _kernel(**inputs):
         return _C.JITCompiler.instance().execute(expr, inputs)
 
-    def compile(expr: str):
-        """Return a callable that runs a JIT kernel expression.
+    _kernel.__name__ = "jit_" + "".join(c if c.isalnum() else "_" for c in expr)
+    _kernel.__doc__ = f"JIT kernel for: {expr}"
+    return _kernel
 
-        Example:
-            fused_relu_add = tc.jit.compile("relu(add(x, b))")
-            out = fused_relu_add(x=x, b=b)
-        """
-        def _kernel(**inputs):
-            return _C.JITCompiler.instance().execute(expr, inputs)
-        _kernel.__name__ = f"jit[{expr}]"
-        return _kernel
 
-    @contextlib.contextmanager
-    def kernel_cache_stats():
-        """Context manager that prints JIT cache usage after the block."""
-        jit = _C.JITCompiler.instance()
-        yield jit
-        print("[novatorch JIT] Kernel cache active.")
-
-    __all__ = ["execute", "compile", "kernel_cache_stats"]
-
-except (ImportError, Exception):
-    pass
+def clear_cache():
+    """Drop every compiled kernel and unload its module."""
+    _C.JITCompiler.instance().clear_cache()

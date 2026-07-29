@@ -107,10 +107,14 @@ class DataLoader:
             return arr
 
     def _to_cuda(self, arr: np.ndarray):
+        """Upload a numpy batch to the GPU, keeping integer labels as int32."""
         if not _HAS_CUDA:
             return arr
+        if arr.dtype.kind in "iub":
+            arr = np.ascontiguousarray(arr, dtype=np.int32)
+            return _C.Tensor.from_numpy(arr, True, _C.DType.int32)
         arr = np.ascontiguousarray(arr, dtype=np.float32)
-        return _C.Tensor.from_numpy(arr, cuda=True)
+        return _C.Tensor.from_numpy(arr, True, _C.DType.float32)
 
     def _prefetch_iter(self, batches):
         q = queue.Queue(maxsize=self.num_prefetch)

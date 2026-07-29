@@ -1,269 +1,305 @@
-﻿#pragma once
+#pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
-#include <cmath>
 #include <curand_kernel.h>
+#include <cmath>
+
+#include "common.cuh"
 
 namespace novatorch {
 namespace kernels {
 
 // ---------------------------------------------------------------
-// Grid/block sizing utilities
+// Binary functors
 // ---------------------------------------------------------------
-constexpr int kBlockSize = 256;
-constexpr int kMaxGrid   = 65535;
+struct AddOp     { __device__ float operator()(float a, float b) const { return a + b; } };
+struct SubOp     { __device__ float operator()(float a, float b) const { return a - b; } };
+struct MulOp     { __device__ float operator()(float a, float b) const { return a * b; } };
+struct DivOp     { __device__ float operator()(float a, float b) const { return a / b; } };
+struct MaxBinOp  { __device__ float operator()(float a, float b) const { return a > b ? a : b; } };
+struct MinBinOp  { __device__ float operator()(float a, float b) const { return a < b ? a : b; } };
+struct EqOp      { __device__ float operator()(float a, float b) const { return a == b ? 1.f : 0.f; } };
+struct GtBinOp   { __device__ float operator()(float a, float b) const { return a >  b ? 1.f : 0.f; } };
+struct LtBinOp   { __device__ float operator()(float a, float b) const { return a <  b ? 1.f : 0.f; } };
+// grad * (x > 0)
+struct MaskMulOp { __device__ float operator()(float g, float x) const { return x > 0.f ? g : 0.f; } };
 
-inline int grid1d(int64_t n) {
-    return static_cast<int>(std::min<int64_t>((n + kBlockSize - 1) / kBlockSize, kMaxGrid));
-}
-
-// ---------------------------------------------------------------
-// Vectorized load/store helpers (128-bit loads for alignment)
-// ---------------------------------------------------------------
-template<typename T> struct Vec4 { T x, y, z, w; };
-
-// ---------------------------------------------------------------
-// Generic elementwise binary kernel
-// ---------------------------------------------------------------
-template<typename T, typename Op>
-__global__ void elementwise_binary_kernel(
-    T* __restrict__ out,
-    const T* __restrict__ a,
-    const T* __restrict__ b,
-    int64_t n,
-    Op op)
-{
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        out[idx] = op(a[idx], b[idx]);
-    }
-}
-
-// Generic elementwise unary kernel
-template<typename T, typename Op>
-__global__ void elementwise_unary_kernel(
-    T* __restrict__ out,
-    const T* __restrict__ in,
-    int64_t n,
-    Op op)
-{
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        out[idx] = op(in[idx]);
-    }
-}
-
-// Scalar broadcast version
-template<typename T, typename Op>
-__global__ void elementwise_scalar_kernel(
-    T* __restrict__ out,
-    const T* __restrict__ a,
-    T scalar,
-    int64_t n,
-    Op op)
-{
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        out[idx] = op(a[idx], scalar);
-    }
-}
+struct AxpbyOp {
+    float alpha, beta;
+    __device__ float operator()(float a, float b) const { return alpha * a + beta * b; }
+};
 
 // ---------------------------------------------------------------
-// Operation functors (device-callable)
+// Unary functors
 // ---------------------------------------------------------------
-struct AddOp {
-    template<typename T> __device__ T operator()(T a, T b) const { return a + b; }
-};
-struct SubOp {
-    template<typename T> __device__ T operator()(T a, T b) const { return a - b; }
-};
-struct MulOp {
-    template<typename T> __device__ T operator()(T a, T b) const { return a * b; }
-};
-struct DivOp {
-    template<typename T> __device__ T operator()(T a, T b) const { return a / b; }
-};
-struct MaxBinOp {
-    template<typename T> __device__ T operator()(T a, T b) const { return a > b ? a : b; }
-};
-struct MinBinOp {
-    template<typename T> __device__ T operator()(T a, T b) const { return a < b ? a : b; }
-};
-struct NegOp {
-    template<typename T> __device__ T operator()(T a) const { return -a; }
-};
-struct AbsOp {
-    template<typename T> __device__ T operator()(T a) const { return a < T(0) ? -a : a; }
-};
-struct SqrtOp {
-    __device__ float  operator()(float x)  const { return ::sqrtf(x); }
-    __device__ double operator()(double x) const { return ::sqrt(x); }
-    __device__ __half operator()(__half x) const { return hsqrt(x); }
-};
-struct ExpOp {
-    __device__ float  operator()(float x)  const { return ::expf(x); }
-    __device__ double operator()(double x) const { return ::exp(x); }
-    __device__ __half operator()(__half x) const { return hexp(x); }
-};
-struct LogOp {
-    __device__ float  operator()(float x)  const { return ::logf(x); }
-    __device__ double operator()(double x) const { return ::log(x); }
-    __device__ __half operator()(__half x) const { return hlog(x); }
-};
-struct SigmoidOp {
-    __device__ float  operator()(float x)  const { return 1.f / (1.f + expf(-x)); }
-    __device__ __half operator()(__half x) const {
-        return __hdiv(__float2half(1.f),
-                      __hadd(__float2half(1.f), hexp(__hneg(x))));
-    }
-};
-struct TanhOp {
-    __device__ float  operator()(float x)  const { return tanhf(x); }
-    __device__ __half operator()(__half x) const { return __float2half(tanhf(__half2float(x))); }
-};
-struct ReluOp {
-    __device__ float  operator()(float x)  const { return x > 0.f ? x : 0.f; }
-    __device__ __half operator()(__half x) const { return __hgt(x, __float2half(0.f)) ? x : __float2half(0.f); }
-};
+struct NegOp        { __device__ float operator()(float x) const { return -x; } };
+struct AbsOp        { __device__ float operator()(float x) const { return fabsf(x); } };
+struct SqrtOp       { __device__ float operator()(float x) const { return sqrtf(x); } };
+struct RsqrtOp      { __device__ float operator()(float x) const { return rsqrtf(x); } };
+struct ExpOp        { __device__ float operator()(float x) const { return __expf(x); } };
+struct LogOp        { __device__ float operator()(float x) const { return __logf(x); } };
+struct ReciprocalOp { __device__ float operator()(float x) const { return 1.f / x; } };
+struct SignOp       { __device__ float operator()(float x) const { return x > 0.f ? 1.f : (x < 0.f ? -1.f : 0.f); } };
+struct SigmoidOp    { __device__ float operator()(float x) const { return 1.f / (1.f + expf(-x)); } };
+struct TanhOp       { __device__ float operator()(float x) const { return tanhf(x); } };
+struct ReluOp       { __device__ float operator()(float x) const { return x > 0.f ? x : 0.f; } };
+struct SiluOp       { __device__ float operator()(float x) const { return x / (1.f + expf(-x)); } };
+
 struct GeluOp {
+    // tanh approximation (matches PyTorch's approximate='tanh')
     __device__ float operator()(float x) const {
-        return 0.5f * x * (1.f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
+        float x3 = x * x * x;
+        return 0.5f * x * (1.f + tanhf(0.7978845608028654f * (x + 0.044715f * x3)));
     }
-    __device__ __half operator()(__half x) const { return __float2half((*this)(__half2float(x))); }
 };
-struct SiluOp {
-    __device__ float operator()(float x) const { return x / (1.f + expf(-x)); }
-    __device__ __half operator()(__half x) const { return __float2half((*this)(__half2float(x))); }
+struct GeluGradOp {
+    __device__ float operator()(float g, float x) const {
+        const float k0 = 0.7978845608028654f;
+        const float k1 = 0.044715f;
+        float x3    = x * x * x;
+        float inner = k0 * (x + k1 * x3);
+        float t     = tanhf(inner);
+        float dt    = (1.f - t * t) * k0 * (1.f + 3.f * k1 * x * x);
+        return g * (0.5f * (1.f + t) + 0.5f * x * dt);
+    }
+};
+struct SiluGradOp {
+    __device__ float operator()(float g, float x) const {
+        float s = 1.f / (1.f + expf(-x));
+        return g * (s * (1.f + x * (1.f - s)));
+    }
 };
 struct LeakyReluOp {
-    float negative_slope;
-    __device__ float  operator()(float x)  const { return x > 0.f ? x : negative_slope * x; }
-    __device__ __half operator()(__half x) const { return __float2half((*this)(__half2float(x))); }
+    float slope;
+    __device__ float operator()(float x) const { return x > 0.f ? x : slope * x; }
+};
+struct LeakyReluGradOp {
+    float slope;
+    __device__ float operator()(float g, float x) const { return x > 0.f ? g : slope * g; }
 };
 struct PowOp {
-    float exp;
-    __device__ float  operator()(float x)  const { return powf(x, exp); }
-    __device__ __half operator()(__half x) const { return __float2half(powf(__half2float(x), exp)); }
+    float e;
+    __device__ float operator()(float x) const { return powf(x, e); }
 };
 struct ClampOp {
     float lo, hi;
     __device__ float operator()(float x) const { return x < lo ? lo : (x > hi ? hi : x); }
-    __device__ __half operator()(__half x) const {
-        float v = __half2float(x);
-        return __float2half(v < lo ? lo : (v > hi ? hi : v));
-    }
 };
-struct FillOp {
-    float val;
-    __device__ float  operator()(float, float)   const { return val; }
-    __device__ __half operator()(__half, __half) const { return __float2half(val); }
+struct ClampGradOp {
+    float lo, hi;
+    __device__ float operator()(float g, float x) const { return (x < lo || x > hi) ? 0.f : g; }
 };
+struct AddScalarOp { float s; __device__ float operator()(float x) const { return x + s; } };
+struct MulScalarOp { float s; __device__ float operator()(float x) const { return x * s; } };
+struct RsubOp      { float s; __device__ float operator()(float x) const { return s - x; } };
+struct RdivOp      { float s; __device__ float operator()(float x) const { return s / x; } };
+struct GtScalarOp  { float s; __device__ float operator()(float x) const { return x >  s ? 1.f : 0.f; } };
+struct LtScalarOp  { float s; __device__ float operator()(float x) const { return x <  s ? 1.f : 0.f; } };
+struct GeScalarOp  { float s; __device__ float operator()(float x) const { return x >= s ? 1.f : 0.f; } };
+struct LeScalarOp  { float s; __device__ float operator()(float x) const { return x <= s ? 1.f : 0.f; } };
 
 // ---------------------------------------------------------------
-// Fused multiply-add:  out = a * b + c
+// Dense (contiguous) elementwise kernels
 // ---------------------------------------------------------------
-template<typename T>
-__global__ void fma_kernel(T* out, const T* a, const T* b, const T* c, int64_t n) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+template<typename Op>
+__global__ void unary_kernel(float* __restrict__ out, const float* __restrict__ in,
+                             int64_t n, Op op) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        out[idx] = a[idx] * b[idx] + c[idx];
-    }
+    for (; idx < n; idx += stride) out[idx] = op(in[idx]);
+}
+
+template<typename Op>
+__global__ void binary_kernel(float* __restrict__ out, const float* __restrict__ a,
+                              const float* __restrict__ b, int64_t n, Op op) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) out[idx] = op(a[idx], b[idx]);
 }
 
 // ---------------------------------------------------------------
-// Fused  out[i] = alpha * a[i] + beta * b[i]
+// Broadcasting binary kernel: strides of 0 replicate along a dim
 // ---------------------------------------------------------------
-template<typename T>
-__global__ void axpby_kernel(T* out, const T* a, const T* b, float alpha, float beta, int64_t n) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        out[idx] = static_cast<T>(alpha) * a[idx] + static_cast<T>(beta) * b[idx];
-    }
-}
-
-// ---------------------------------------------------------------
-// Broadcasting binary: handles dim-wise broadcast via stride tricks
-// ---------------------------------------------------------------
-static __global__ void broadcast_add_kernel(
-    float* out,
-    const float* a, const float* b,
-    const int64_t* a_strides, const int64_t* b_strides,
-    const int64_t* out_shape,
-    int ndim, int64_t numel)
+template<typename Op>
+__global__ void broadcast_binary_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    DimArray out_shape, DimArray a_strides, DimArray b_strides,
+    int ndim, int64_t n, Op op)
 {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= numel) return;
-
-    int64_t remaining = idx;
-    int64_t a_idx = 0, b_idx = 0;
-    for (int d = ndim - 1; d >= 0; --d) {
-        int64_t coord = remaining % out_shape[d];
-        remaining /= out_shape[d];
-        a_idx += (a_strides[d] > 0 ? coord : 0) * (a_strides[d] > 0 ? a_strides[d] : 0);
-        b_idx += (b_strides[d] > 0 ? coord : 0) * (b_strides[d] > 0 ? b_strides[d] : 0);
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) {
+        int64_t rem = idx, ao = 0, bo = 0;
+        #pragma unroll
+        for (int d = kMaxDimsK - 1; d >= 0; --d) {
+            if (d >= ndim) continue;
+            int64_t coord = rem % out_shape[d];
+            rem /= out_shape[d];
+            ao += coord * a_strides[d];
+            bo += coord * b_strides[d];
+        }
+        out[idx] = op(a[ao], b[bo]);
     }
-    out[idx] = a[a_idx] + b[b_idx];
 }
 
 // ---------------------------------------------------------------
-// Type-cast kernel
+// Strided gather: materialize an arbitrarily strided view as contiguous
+// ---------------------------------------------------------------
+template<typename T>
+__global__ void strided_copy_kernel(
+    T* __restrict__ out, const T* __restrict__ in,
+    DimArray shape, DimArray in_strides, int ndim, int64_t n)
+{
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) {
+        int64_t rem = idx, off = 0;
+        for (int d = ndim - 1; d >= 0; --d) {
+            int64_t coord = rem % shape[d];
+            rem /= shape[d];
+            off += coord * in_strides[d];
+        }
+        out[idx] = in[off];
+    }
+}
+
+// Scatter a contiguous buffer into a strided destination (used by copy_/slice-assign)
+template<typename T>
+__global__ void strided_scatter_kernel(
+    T* __restrict__ out, const T* __restrict__ in,
+    DimArray shape, DimArray out_strides, int ndim, int64_t n)
+{
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) {
+        int64_t rem = idx, off = 0;
+        for (int d = ndim - 1; d >= 0; --d) {
+            int64_t coord = rem % shape[d];
+            rem /= shape[d];
+            off += coord * out_strides[d];
+        }
+        out[off] = in[idx];
+    }
+}
+
+// ---------------------------------------------------------------
+// Type conversion
 // ---------------------------------------------------------------
 template<typename Src, typename Dst>
-__global__ void cast_kernel(Dst* out, const Src* in, int64_t n) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+__global__ void cast_kernel(Dst* __restrict__ out, const Src* __restrict__ in, int64_t n) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        out[idx] = static_cast<Dst>(in[idx]);
+    for (; idx < n; idx += stride) out[idx] = static_cast<Dst>(in[idx]);
+}
+
+// half/bfloat16 need explicit conversion helpers
+static __global__ void cast_f32_to_f16(__half* out, const float* in, int64_t n) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) out[idx] = __float2half(in[idx]);
+}
+static __global__ void cast_f16_to_f32(float* out, const __half* in, int64_t n) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) out[idx] = __half2float(in[idx]);
+}
+static __global__ void cast_f32_to_bf16(__nv_bfloat16* out, const float* in, int64_t n) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) out[idx] = __float2bfloat16(in[idx]);
+}
+static __global__ void cast_bf16_to_f32(float* out, const __nv_bfloat16* in, int64_t n) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) out[idx] = __bfloat162float(in[idx]);
+}
+
+// ---------------------------------------------------------------
+// Fill / random
+// ---------------------------------------------------------------
+template<typename T>
+__global__ void fill_kernel(T* __restrict__ out, T value, int64_t n) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < n; idx += stride) out[idx] = value;
+}
+
+static __global__ void uniform_random_kernel(float* __restrict__ out, int64_t n,
+                                             float lo, float hi, unsigned long long seed) {
+    int64_t tid    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, tid, 0, &state);
+    for (int64_t idx = tid; idx < n; idx += stride)
+        out[idx] = lo + (hi - lo) * curand_uniform(&state);
+}
+
+static __global__ void normal_random_kernel(float* __restrict__ out, int64_t n,
+                                            float mean, float stddev, unsigned long long seed) {
+    int64_t tid    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, tid, 0, &state);
+    for (int64_t idx = tid; idx < n; idx += stride)
+        out[idx] = mean + stddev * curand_normal(&state);
+}
+
+static __global__ void randint_kernel(int32_t* __restrict__ out, int64_t n,
+                                      int64_t lo, int64_t high, unsigned long long seed) {
+    int64_t tid    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, tid, 0, &state);
+    int64_t range = high - lo;
+    for (int64_t idx = tid; idx < n; idx += stride) {
+        unsigned int r = curand(&state);
+        out[idx] = static_cast<int32_t>(lo + (r % range));
     }
 }
 
 // ---------------------------------------------------------------
-// Random fill kernels
+// Dropout: writes a 0/1 mask (scaled) and applies it
 // ---------------------------------------------------------------
-static __global__ void uniform_random_kernel(float* out, int64_t n, unsigned long long seed) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    curandState state;
-    curand_init(seed, idx, 0, &state);
+static __global__ void dropout_kernel(float* __restrict__ out, float* __restrict__ mask,
+                                      const float* __restrict__ in,
+                                      float p, int64_t n, unsigned long long seed) {
+    int64_t tid    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        out[idx] = curand_uniform(&state);
-        curand_init(seed, idx, 0, &state);
-    }
-}
-
-static __global__ void normal_random_kernel(float* out, int64_t n, float mean, float std,
-                                      unsigned long long seed) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    curandState state;
-    curand_init(seed, idx, 0, &state);
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        out[idx] = curand_normal(&state) * std + mean;
-        curand_init(seed, idx, 0, &state);
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, tid, 0, &state);
+    float scale = 1.f / (1.f - p);
+    for (int64_t idx = tid; idx < n; idx += stride) {
+        float keep = (curand_uniform(&state) >= p) ? scale : 0.f;
+        mask[idx]  = keep;
+        out[idx]   = in[idx] * keep;
     }
 }
 
 // ---------------------------------------------------------------
-// Dropout kernel
+// where(cond, a, b) with cond as a float mask
 // ---------------------------------------------------------------
-static __global__ void dropout_kernel(float* out, const float* in, float* mask,
-                                 float p, int64_t n, unsigned long long seed) {
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    curandState state;
-    curand_init(seed, idx, 0, &state);
-    float inv = 1.f / (1.f - p);
+static __global__ void where_kernel(float* __restrict__ out, const float* __restrict__ cond,
+                                    const float* __restrict__ a, const float* __restrict__ b,
+                                    int64_t n) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (; idx < n; idx += stride) {
-        float r = curand_uniform(&state);
-        mask[idx] = (r > p) ? 1.f : 0.f;
-        out[idx]  = in[idx] * mask[idx] * inv;
-        curand_init(seed, idx, 0, &state);
+    for (; idx < n; idx += stride) out[idx] = cond[idx] != 0.f ? a[idx] : b[idx];
+}
+
+// Additive causal mask on [B*H, S, S] attention scores
+static __global__ void causal_mask_kernel(float* __restrict__ scores,
+                                          int64_t rows, int seq_q, int seq_k, float neg_inf) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total  = rows * seq_q * seq_k;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        int k = static_cast<int>(idx % seq_k);
+        int q = static_cast<int>((idx / seq_k) % seq_q);
+        // allow key positions up to the query position (aligned to the end)
+        if (k > q + (seq_k - seq_q)) scores[idx] = neg_inf;
     }
 }
 

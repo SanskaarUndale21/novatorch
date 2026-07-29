@@ -1,14 +1,20 @@
-﻿"""novatorch.optim - Optimizer and scheduler API"""
+"""novatorch.optim - optimizers (C++) and learning-rate schedulers (Python)."""
 
-try:
-    from .._novatorch_C import Optimizer, SGD, Adam, AdamW
-except ImportError:
-    pass
+from .._novatorch_C import Optimizer, SGD, Adam, AdamW, RMSprop  # noqa: F401
 
-from .schedulers import (
+from .schedulers import (  # noqa: F401
     LRScheduler,
     StepLR,
+    MultiStepLR,
+    ExponentialLR,
     CosineAnnealingLR,
     LinearWarmupCosineDecay,
     OneCycleLR,
+    ReduceLROnPlateau,
 )
+
+__all__ = [
+    "Optimizer", "SGD", "Adam", "AdamW", "RMSprop",
+    "LRScheduler", "StepLR", "MultiStepLR", "ExponentialLR", "CosineAnnealingLR",
+    "LinearWarmupCosineDecay", "OneCycleLR", "ReduceLROnPlateau",
+]

@@ -1,273 +1,278 @@
-﻿#pragma once
+#pragma once
 #include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <float.h>
-#include <cmath>
+#include <cfloat>
+#include "common.cuh"
 
 namespace novatorch {
 namespace kernels {
 
-using ::max;
-using ::min;
-
 // ---------------------------------------------------------------
-// Warp-level reduction primitives
+// Full reduction (two stage: one partial per block, then one block)
 // ---------------------------------------------------------------
-template<typename T>
-__device__ __forceinline__ T warp_reduce_sum(T val) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        val += __shfl_down_sync(0xffffffff, val, offset);
-    return val;
-}
-
-template<typename T>
-__device__ __forceinline__ T warp_reduce_max(T val) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        val = max(val, __shfl_down_sync(0xffffffff, val, offset));
-    return val;
-}
-
-template<typename T>
-__device__ __forceinline__ T warp_reduce_min(T val) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        val = min(val, __shfl_down_sync(0xffffffff, val, offset));
-    return val;
-}
-
-// ---------------------------------------------------------------
-// Block-level sum reduction using shared memory
-// ---------------------------------------------------------------
-template<typename T, int BLOCK>
-__device__ T block_reduce_sum(T val) {
-    __shared__ T smem[BLOCK / 32];
-    int lane = threadIdx.x % 32;
-    int warp = threadIdx.x / 32;
-
-    val = warp_reduce_sum(val);
-    if (lane == 0) smem[warp] = val;
-    __syncthreads();
-
-    val = (threadIdx.x < BLOCK / 32) ? smem[lane] : T(0);
-    if (warp == 0) val = warp_reduce_sum(val);
-    return val;
-}
-
-template<typename T, int BLOCK>
-__device__ T block_reduce_max(T val) {
-    __shared__ T smem[BLOCK / 32];
-    int lane = threadIdx.x % 32;
-    int warp = threadIdx.x / 32;
-
-    val = warp_reduce_max(val);
-    if (lane == 0) smem[warp] = val;
-    __syncthreads();
-
-    val = (threadIdx.x < BLOCK / 32) ? smem[lane] : T(-1e30f);
-    if (warp == 0) val = warp_reduce_max(val);
-    return val;
-}
-
-// ---------------------------------------------------------------
-// Global reduction: sum over entire tensor
-// ---------------------------------------------------------------
-template<typename T, int BLOCK = 256>
-__global__ void reduce_sum_kernel(T* out, const T* in, int64_t n) {
-    T acc = T(0);
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * BLOCK + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * BLOCK;
+static __global__ void reduce_sum_partial(float* __restrict__ partial,
+                                          const float* __restrict__ in, int64_t n) {
+    __shared__ float smem[kBlockSize / kWarpSize];
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float acc = 0.f;
     for (; idx < n; idx += stride) acc += in[idx];
-    acc = block_reduce_sum<T, BLOCK>(acc);
-    if (threadIdx.x == 0) atomicAdd(out, acc);
+    acc = block_reduce_sum(acc, smem);
+    if (threadIdx.x == 0) partial[blockIdx.x] = acc;
 }
 
-// ---------------------------------------------------------------
-// Row-wise reduction (reduce along dim=last) - shape [M, N] -> [M]
-// ---------------------------------------------------------------
-template<typename T, int BLOCK = 256>
-__global__ void row_reduce_sum_kernel(T* out, const T* in, int M, int N) {
-    int row = blockIdx.x;
-    if (row >= M) return;
-    const T* row_ptr = in + row * N;
-    T acc = T(0);
-    for (int j = threadIdx.x; j < N; j += BLOCK) acc += row_ptr[j];
-    acc = block_reduce_sum<T, BLOCK>(acc);
-    if (threadIdx.x == 0) out[row] = acc;
+static __global__ void reduce_max_partial(float* __restrict__ partial,
+                                          const float* __restrict__ in, int64_t n) {
+    __shared__ float smem[kBlockSize / kWarpSize];
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float acc = -FLT_MAX;
+    for (; idx < n; idx += stride) acc = fmaxf(acc, in[idx]);
+    acc = block_reduce_max(acc, smem, -FLT_MAX);
+    if (threadIdx.x == 0) partial[blockIdx.x] = acc;
 }
 
-template<typename T, int BLOCK = 256>
-__global__ void row_reduce_max_kernel(T* out, int* argmax, const T* in, int M, int N) {
-    int row = blockIdx.x;
-    if (row >= M) return;
-    const T* row_ptr = in + row * N;
-    T   best_val = T(-1e30f);
-    int best_idx = 0;
-    for (int j = threadIdx.x; j < N; j += BLOCK) {
-        if (row_ptr[j] > best_val) { best_val = row_ptr[j]; best_idx = j; }
-    }
-    // warp reduce max
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        T   v = __shfl_down_sync(0xffffffff, best_val, off);
-        int i = __shfl_down_sync(0xffffffff, best_idx, off);
-        if (v > best_val) { best_val = v; best_idx = i; }
-    }
-    __shared__ T   smem_v[BLOCK / 32];
-    __shared__ int smem_i[BLOCK / 32];
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    if (lane == 0) { smem_v[warp] = best_val; smem_i[warp] = best_idx; }
+// min via max of negated values
+static __global__ void reduce_min_partial(float* __restrict__ partial,
+                                          const float* __restrict__ in, int64_t n) {
+    __shared__ float smem[kBlockSize / kWarpSize];
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float acc = -FLT_MAX;
+    for (; idx < n; idx += stride) acc = fmaxf(acc, -in[idx]);
+    acc = block_reduce_max(acc, smem, -FLT_MAX);
+    if (threadIdx.x == 0) partial[blockIdx.x] = -acc;
+}
+
+static __global__ void reduce_prod_partial(float* __restrict__ partial,
+                                           const float* __restrict__ in, int64_t n) {
+    __shared__ float smem[kBlockSize];
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float acc = 1.f;
+    for (; idx < n; idx += stride) acc *= in[idx];
+    smem[threadIdx.x] = acc;
     __syncthreads();
-    if (warp == 0) {
-        best_val = (threadIdx.x < BLOCK / 32) ? smem_v[lane] : T(-1e30f);
-        best_idx = (threadIdx.x < BLOCK / 32) ? smem_i[lane] : 0;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            T   v = __shfl_down_sync(0xffffffff, best_val, off);
-            int i = __shfl_down_sync(0xffffffff, best_idx, off);
-            if (v > best_val) { best_val = v; best_idx = i; }
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] *= smem[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) partial[blockIdx.x] = smem[0];
+}
+
+// ---------------------------------------------------------------
+// Dim reduction: input viewed as [outer, D, inner], output [outer, inner]
+// ---------------------------------------------------------------
+static __global__ void reduce_dim_sum(float* __restrict__ out, const float* __restrict__ in,
+                                      int64_t outer, int64_t D, int64_t inner) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total  = outer * inner;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        int64_t o = idx / inner, i = idx % inner;
+        const float* base = in + o * D * inner + i;
+        float acc = 0.f;
+        for (int64_t d = 0; d < D; ++d) acc += base[d * inner];
+        out[idx] = acc;
+    }
+}
+
+// One block per output element: better when D is large and inner is small
+static __global__ void reduce_dim_sum_block(float* __restrict__ out, const float* __restrict__ in,
+                                            int64_t D, int64_t inner) {
+    __shared__ float smem[kBlockSize / kWarpSize];
+    int64_t idx = blockIdx.x;
+    int64_t o = idx / inner, i = idx % inner;
+    const float* base = in + o * D * inner + i;
+    float acc = 0.f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x) acc += base[d * inner];
+    acc = block_reduce_sum(acc, smem);
+    if (threadIdx.x == 0) out[idx] = acc;
+}
+
+// max/min with optional index output (argmax/argmin)
+static __global__ void reduce_dim_max(float* __restrict__ out, int32_t* __restrict__ out_idx,
+                                      const float* __restrict__ in,
+                                      int64_t outer, int64_t D, int64_t inner, bool is_min) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total  = outer * inner;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        int64_t o = idx / inner, i = idx % inner;
+        const float* base = in + o * D * inner + i;
+        float best = is_min ? FLT_MAX : -FLT_MAX;
+        int32_t best_i = 0;
+        for (int64_t d = 0; d < D; ++d) {
+            float v = base[d * inner];
+            bool better = is_min ? (v < best) : (v > best);
+            if (better) { best = v; best_i = static_cast<int32_t>(d); }
         }
-        if (threadIdx.x == 0) {
-            if (out)    out[row]    = best_val;
-            if (argmax) argmax[row] = best_idx;
+        if (out)     out[idx]     = best;
+        if (out_idx) out_idx[idx] = best_i;
+    }
+}
+
+// Backward of max/min over a dim: route the gradient to the arg position
+static __global__ void reduce_dim_max_backward(float* __restrict__ grad_in,
+                                               const float* __restrict__ grad_out,
+                                               const int32_t* __restrict__ arg,
+                                               int64_t outer, int64_t D, int64_t inner) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total  = outer * inner;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        int64_t o = idx / inner, i = idx % inner;
+        int32_t d = arg[idx];
+        grad_in[o * D * inner + d * inner + i] = grad_out[idx];
+    }
+}
+
+// Broadcast a [outer, inner] gradient back across the reduced dim
+static __global__ void expand_dim_backward(float* __restrict__ grad_in,
+                                           const float* __restrict__ grad_out,
+                                           int64_t D, int64_t inner, int64_t total, float scale) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        int64_t i = idx % inner;
+        int64_t o = idx / (D * inner);
+        grad_in[idx] = grad_out[o * inner + i] * scale;
+    }
+}
+
+// ---------------------------------------------------------------
+// Row-wise softmax / log-softmax over the last dim: input [rows, cols]
+// ---------------------------------------------------------------
+static __global__ void softmax_kernel(float* __restrict__ out, const float* __restrict__ in,
+                                      int64_t cols, bool log_mode) {
+    __shared__ float smem[kBlockSize / kWarpSize];
+    __shared__ float row_max, row_sum;
+
+    int64_t row = blockIdx.x;
+    const float* x = in  + row * cols;
+    float*       y = out + row * cols;
+
+    float local_max = -FLT_MAX;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+        local_max = fmaxf(local_max, x[c]);
+    local_max = block_reduce_max(local_max, smem, -FLT_MAX);
+    if (threadIdx.x == 0) row_max = local_max;
+    __syncthreads();
+
+    float local_sum = 0.f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+        local_sum += expf(x[c] - row_max);
+    __syncthreads();
+    local_sum = block_reduce_sum(local_sum, smem);
+    if (threadIdx.x == 0) row_sum = local_sum;
+    __syncthreads();
+
+    if (log_mode) {
+        float log_sum = logf(row_sum);
+        for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+            y[c] = (x[c] - row_max) - log_sum;
+    } else {
+        float inv = 1.f / row_sum;
+        for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+            y[c] = expf(x[c] - row_max) * inv;
+    }
+}
+
+// softmax:     grad_in = y * (grad - sum(grad * y))
+// log softmax: grad_in = grad - exp(y) * sum(grad)
+static __global__ void softmax_backward_kernel(float* __restrict__ grad_in,
+                                               const float* __restrict__ grad_out,
+                                               const float* __restrict__ y,
+                                               int64_t cols, bool log_mode) {
+    __shared__ float smem[kBlockSize / kWarpSize];
+    __shared__ float row_dot;
+
+    int64_t row = blockIdx.x;
+    const float* g  = grad_out + row * cols;
+    const float* yy = y        + row * cols;
+    float*       gi = grad_in  + row * cols;
+
+    float acc = 0.f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+        acc += log_mode ? g[c] : g[c] * yy[c];
+    acc = block_reduce_sum(acc, smem);
+    if (threadIdx.x == 0) row_dot = acc;
+    __syncthreads();
+
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        if (log_mode) gi[c] = g[c] - expf(yy[c]) * row_dot;
+        else          gi[c] = yy[c] * (g[c] - row_dot);
+    }
+}
+
+// ---------------------------------------------------------------
+// Negative log likelihood over log-probabilities [rows, cols]
+// ---------------------------------------------------------------
+static __global__ void nll_loss_kernel(float* __restrict__ out_per_row,
+                                       const float* __restrict__ log_probs,
+                                       const int32_t* __restrict__ targets,
+                                       int64_t rows, int64_t cols,
+                                       int ignore_index, float label_smoothing) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (; idx < rows; idx += stride) {
+        int32_t t = targets[idx];
+        if (t == ignore_index || t < 0 || t >= cols) { out_per_row[idx] = 0.f; continue; }
+        const float* lp = log_probs + idx * cols;
+        float loss = -lp[t];
+        if (label_smoothing > 0.f) {
+            float smooth = 0.f;
+            for (int64_t c = 0; c < cols; ++c) smooth -= lp[c];
+            smooth /= static_cast<float>(cols);
+            loss = (1.f - label_smoothing) * loss + label_smoothing * smooth;
         }
+        out_per_row[idx] = loss;
     }
 }
 
-// ---------------------------------------------------------------
-// Column-wise reduction: [M, N] -> [N]
-// ---------------------------------------------------------------
-template<typename T>
-__global__ void col_reduce_sum_kernel(T* out, const T* in, int M, int N) {
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= N) return;
-    T acc = T(0);
-    for (int row = 0; row < M; ++row) acc += in[row * N + col];
-    out[col] = acc;
-}
-
-// ---------------------------------------------------------------
-// Softmax (numerically stable) - operates on last dimension
-// Shape: [batch, seq_len, d] -> each row of size d
-// ---------------------------------------------------------------
-template<typename T, int BLOCK = 256>
-__global__ void softmax_kernel(T* out, const T* in, int rows, int cols) {
-    int row = blockIdx.x;
-    if (row >= rows) return;
-    const T* x = in  + row * cols;
-    T*       y = out + row * cols;
-
-    // Step 1: find max
-    T mx = T(-1e30f);
-    for (int j = threadIdx.x; j < cols; j += BLOCK)
-        mx = max(mx, x[j]);
-    mx = block_reduce_max<T, BLOCK>(mx);
-    mx = __shfl_sync(0xffffffff, mx, 0);
-
-    // Step 2: exp(x - max) and sum
-    T sum = T(0);
-    for (int j = threadIdx.x; j < cols; j += BLOCK) {
-        T v = expf(static_cast<float>(x[j]) - static_cast<float>(mx));
-        y[j] = v;
-        sum += v;
-    }
-    sum = block_reduce_sum<T, BLOCK>(sum);
-    sum = __shfl_sync(0xffffffff, sum, 0);
-
-    // Step 3: normalize
-    for (int j = threadIdx.x; j < cols; j += BLOCK)
-        y[j] = y[j] / sum;
-}
-
-// ---------------------------------------------------------------
-// Log-softmax
-// ---------------------------------------------------------------
-template<typename T, int BLOCK = 256>
-__global__ void log_softmax_kernel(T* out, const T* in, int rows, int cols) {
-    int row = blockIdx.x;
-    if (row >= rows) return;
-    const T* x = in  + row * cols;
-    T*       y = out + row * cols;
-
-    T mx = T(-1e30f);
-    for (int j = threadIdx.x; j < cols; j += BLOCK) mx = max(mx, x[j]);
-    mx = block_reduce_max<T, BLOCK>(mx);
-    mx = __shfl_sync(0xffffffff, mx, 0);
-
-    T sum = T(0);
-    for (int j = threadIdx.x; j < cols; j += BLOCK)
-        sum += expf(static_cast<float>(x[j]) - static_cast<float>(mx));
-    sum = block_reduce_sum<T, BLOCK>(sum);
-    sum = __shfl_sync(0xffffffff, sum, 0);
-    T log_sum = logf(sum);
-
-    for (int j = threadIdx.x; j < cols; j += BLOCK)
-        y[j] = static_cast<T>(static_cast<float>(x[j]) - static_cast<float>(mx) - log_sum);
-}
-
-// ---------------------------------------------------------------
-// Layer normalization:  out = (x - mean) / sqrt(var + eps) * gamma + beta
-// ---------------------------------------------------------------
-template<typename T, int BLOCK = 256>
-__global__ void layernorm_fwd_kernel(
-    T* out, const T* in, const T* gamma, const T* beta,
-    int rows, int cols, float eps)
-{
-    int row = blockIdx.x;
-    if (row >= rows) return;
-    const T* x = in  + row * cols;
-    T*       y = out + row * cols;
-
-    // Compute mean
-    float mean = 0.f;
-    for (int j = threadIdx.x; j < cols; j += BLOCK)
-        mean += static_cast<float>(x[j]);
-    mean = block_reduce_sum<float, BLOCK>(mean);
-    mean = __shfl_sync(0xffffffff, mean, 0);
-    mean /= static_cast<float>(cols);
-
-    // Compute variance
-    float var = 0.f;
-    for (int j = threadIdx.x; j < cols; j += BLOCK) {
-        float d = static_cast<float>(x[j]) - mean;
-        var += d * d;
-    }
-    var = block_reduce_sum<float, BLOCK>(var);
-    var = __shfl_sync(0xffffffff, var, 0);
-    var = var / static_cast<float>(cols);
-    float inv_std = rsqrtf(var + eps);
-
-    for (int j = threadIdx.x; j < cols; j += BLOCK) {
-        float norm = (static_cast<float>(x[j]) - mean) * inv_std;
-        y[j] = static_cast<T>(norm * static_cast<float>(gamma[j]) + static_cast<float>(beta[j]));
+// grad_log_probs[r, c] = scale * (-(1 - ls) * [c == t] - ls / C)
+static __global__ void nll_loss_backward_kernel(float* __restrict__ grad_log_probs,
+                                                const float* __restrict__ grad_out,
+                                                const int32_t* __restrict__ targets,
+                                                int64_t rows, int64_t cols,
+                                                int ignore_index, float label_smoothing,
+                                                float norm) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total  = rows * cols;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float g = grad_out[0] * norm;
+    for (; idx < total; idx += stride) {
+        int64_t r = idx / cols, c = idx % cols;
+        int32_t t = targets[r];
+        if (t == ignore_index || t < 0 || t >= cols) { grad_log_probs[idx] = 0.f; continue; }
+        float v = (c == t) ? -(1.f - label_smoothing) : 0.f;
+        if (label_smoothing > 0.f) v -= label_smoothing / static_cast<float>(cols);
+        grad_log_probs[idx] = v * g;
     }
 }
 
-// ---------------------------------------------------------------
-// Batch normalization (inference mode)
-// ---------------------------------------------------------------
-template<typename T>
-__global__ void batchnorm_inf_kernel(
-    T* out, const T* in,
-    const T* gamma, const T* beta,
-    const T* running_mean, const T* running_var,
-    int N, int C, int HW, float eps)
-{
-    int c   = blockIdx.x;
-    int idx = blockIdx.y * blockDim.x + threadIdx.x;
-    if (c >= C || idx >= N * HW) return;
+// Count how many non-ignored rows contribute to the loss
+static __global__ void count_valid_targets(int32_t* __restrict__ count,
+                                           const int32_t* __restrict__ targets,
+                                           int64_t rows, int ignore_index) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    int local = 0;
+    for (; idx < rows; idx += stride) local += (targets[idx] == ignore_index) ? 0 : 1;
+    local = warp_reduce_sum(local);
+    if ((threadIdx.x % kWarpSize) == 0 && local) atomicAdd(count, local);
+}
 
-    float mean = static_cast<float>(running_mean[c]);
-    float var  = static_cast<float>(running_var[c]);
-    float inv  = rsqrtf(var + eps);
-    float g    = static_cast<float>(gamma[c]);
-    float b    = static_cast<float>(beta[c]);
-
-    int n = idx / HW, hw = idx % HW;
-    int linear = (n * C + c) * HW + hw;
-    float x = static_cast<float>(in[linear]);
-    out[linear] = static_cast<T>((x - mean) * inv * g + b);
+// Accuracy helper: count matches between predicted and target class ids
+static __global__ void count_correct_kernel(int32_t* __restrict__ count,
+                                            const int32_t* __restrict__ pred,
+                                            const int32_t* __restrict__ target,
+                                            int64_t n) {
+    int64_t idx    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    int local = 0;
+    for (; idx < n; idx += stride) local += (pred[idx] == target[idx]) ? 1 : 0;
+    local = warp_reduce_sum(local);
+    if ((threadIdx.x % kWarpSize) == 0 && local) atomicAdd(count, local);
 }
 
 } // namespace kernels

@@ -1,163 +1,335 @@
-﻿#include "tensor.h"
+#include "tensor.h"
 #include "device.h"
+#include "internal.h"
 #include "../cuda/memory_pool.h"
+#include "../cuda/kernels/common.cuh"
 #include "../cuda/kernels/elementwise.cuh"
-#include "../cuda/kernels/reduction.cuh"
-#include "../cuda/kernels/matmul.cuh"
-#include "../autograd/engine.h"
 #include "../autograd/node.h"
+#include "../autograd/engine.h"
+
 #include <sstream>
 #include <iostream>
+#include <iomanip>
 #include <random>
-#include <numeric>
 #include <cstring>
-#include <cassert>
+#include <algorithm>
+#include <stdexcept>
+#include <mutex>
 
 namespace novatorch {
 
-// ---------------------------------------------------------------
+// ===============================================================
+// Shape helpers
+// ===============================================================
+int64_t numel_of(const Shape& shape) {
+    int64_t n = 1;
+    for (auto d : shape) n *= d;
+    return n;
+}
+
+Strides contiguous_strides(const Shape& shape) {
+    int nd = static_cast<int>(shape.size());
+    Strides s(nd, 1);
+    for (int i = nd - 2; i >= 0; --i) s[i] = s[i + 1] * shape[i + 1];
+    return s;
+}
+
+std::string shape_to_string(const Shape& s) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (i) oss << ", ";
+        oss << s[i];
+    }
+    oss << "]";
+    return oss.str();
+}
+
+int normalize_dim(int dim, int64_t ndim) {
+    int nd = static_cast<int>(ndim);
+    if (dim < 0) dim += nd;
+    if (dim < 0 || dim >= nd)
+        throw std::runtime_error("dimension " + std::to_string(dim) +
+                                 " out of range for a " + std::to_string(nd) + "-D tensor");
+    return dim;
+}
+
+Shape broadcast_shapes(const Shape& a, const Shape& b) {
+    size_t nd = std::max(a.size(), b.size());
+    Shape out(nd);
+    for (size_t i = 0; i < nd; ++i) {
+        int64_t da = (i < nd - a.size()) ? 1 : a[i - (nd - a.size())];
+        int64_t db = (i < nd - b.size()) ? 1 : b[i - (nd - b.size())];
+        if (da != db && da != 1 && db != 1)
+            throw std::runtime_error("shapes " + shape_to_string(a) + " and " +
+                                     shape_to_string(b) + " are not broadcastable");
+        out[i] = std::max(da, db);
+    }
+    return out;
+}
+
+// ===============================================================
 // Storage
-// ---------------------------------------------------------------
+// ===============================================================
 Storage::Storage(size_t bytes, Device dev, bool pinned)
-    : nbytes(bytes), device(dev), is_pinned(pinned)
-{
-    if (bytes == 0) { data_ptr = nullptr; return; }
+    : nbytes(bytes), device(dev), is_pinned(pinned) {
+    if (bytes == 0) return;
     if (dev.is_cuda()) {
         CUDA_CHECK(cudaSetDevice(dev.index));
         data_ptr = cuda::cuda_malloc(bytes, dev.index);
+    } else if (pinned) {
+        CUDA_CHECK(cudaMallocHost(&data_ptr, bytes));
     } else {
-        if (pinned) {
-            CUDA_CHECK(cudaMallocHost(&data_ptr, bytes));
-        } else {
-            data_ptr = std::malloc(bytes);
-        }
+        data_ptr = std::malloc(bytes);
+        if (!data_ptr) throw std::bad_alloc();
     }
 }
 
 Storage::~Storage() {
     if (!data_ptr) return;
-    if (device.is_cuda()) {
-        cuda::cuda_free(data_ptr, device.index);
-    } else {
-        if (is_pinned) cudaFreeHost(data_ptr);
-        else std::free(data_ptr);
-    }
+    if (device.is_cuda())      cuda::cuda_free(data_ptr, device.index);
+    else if (is_pinned)        cudaFreeHost(data_ptr);
+    else                       std::free(data_ptr);
 }
 
-// ---------------------------------------------------------------
-// TensorImpl helpers
-// ---------------------------------------------------------------
-static Strides compute_contiguous_strides(const Shape& shape) {
-    int ndim = static_cast<int>(shape.size());
-    Strides s(ndim, 1);
-    for (int i = ndim - 2; i >= 0; --i)
-        s[i] = s[i+1] * shape[i+1];
-    return s;
-}
-
+// ===============================================================
+// TensorImpl
+// ===============================================================
 TensorImpl::TensorImpl(const Shape& shape, DType dtype, Device device)
-    : shape_(shape), dtype_(dtype), device_(device)
-{
-    strides_ = compute_contiguous_strides(shape);
-    size_t bytes = numel() * dtype_size(dtype);
-    storage_ = std::make_shared<Storage>(bytes, device);
-    storage_offset_ = 0;
+    : shape_(shape), dtype_(dtype), device_(device) {
+    if (static_cast<int>(shape.size()) > kMaxDims)
+        throw std::runtime_error("tensors with more than " + std::to_string(kMaxDims) +
+                                 " dimensions are not supported");
+    for (auto d : shape)
+        if (d < 0) throw std::runtime_error("negative dimension in " + shape_to_string(shape));
+    strides_ = contiguous_strides(shape);
+    storage_ = std::make_shared<Storage>(numel() * dtype_size(dtype), device);
 }
 
-TensorImpl::TensorImpl(const Shape& shape, const Strides& strides,
-                        DType dtype, Device device,
-                        std::shared_ptr<Storage> storage, size_t offset)
+TensorImpl::TensorImpl(const Shape& shape, const Strides& strides, DType dtype, Device device,
+                       std::shared_ptr<Storage> storage, int64_t offset)
     : shape_(shape), strides_(strides), dtype_(dtype), device_(device),
       storage_(std::move(storage)), storage_offset_(offset) {}
 
-int64_t TensorImpl::numel() const {
-    if (shape_.empty()) return 1;
-    int64_t n = 1;
-    for (auto d : shape_) n *= d;
-    return n;
-}
+int64_t TensorImpl::numel() const { return numel_of(shape_); }
 
 int64_t TensorImpl::size(int dim) const {
-    int d = (dim < 0) ? dim + static_cast<int>(shape_.size()) : dim;
-    return shape_.at(d);
+    return shape_[normalize_dim(dim, ndim())];
 }
 
 bool TensorImpl::is_contiguous() const {
-    auto expected = compute_contiguous_strides(shape_);
-    return strides_ == expected;
+    int64_t expected = 1;
+    for (int i = static_cast<int>(shape_.size()) - 1; i >= 0; --i) {
+        if (shape_[i] == 1) continue;          // size-1 dims may hold any stride
+        if (strides_[i] != expected) return false;
+        expected *= shape_[i];
+    }
+    return true;
 }
 
 void* TensorImpl::data_ptr() const {
+    if (!storage_ || !storage_->data_ptr) return nullptr;
     char* base = static_cast<char*>(storage_->data_ptr);
-    return base + storage_offset_ * dtype_size(dtype_);
+    return base + storage_offset_ * static_cast<int64_t>(dtype_size(dtype_));
 }
 
-// ---------------------------------------------------------------
-// Tensor factory methods
-// ---------------------------------------------------------------
-Tensor Tensor::empty(const Shape& shape, DType dtype, Device device) {
-    auto impl = std::make_shared<TensorImpl>(shape, dtype, device);
+// ===============================================================
+// Internal helpers shared with ops.cu
+// ===============================================================
+namespace detail {
+
+kernels::DimArray to_dim_array(const std::vector<int64_t>& v) {
+    kernels::DimArray a{};
+    for (int i = 0; i < kMaxDims; ++i) a[i] = (i < static_cast<int>(v.size())) ? v[i] : 1;
+    return a;
+}
+
+Tensor make_view(const Tensor& src, const Shape& shape, const Strides& strides, int64_t offset) {
+    auto impl = std::make_shared<TensorImpl>(shape, strides, src.dtype(), src.device(),
+                                             src.impl()->storage(), offset);
     return Tensor(impl);
 }
 
-Tensor Tensor::zeros(const Shape& shape, DType dtype, Device device) {
-    auto t = empty(shape, dtype, device);
-    if (device.is_cuda()) {
-        CUDA_CHECK(cudaMemset(t.data_ptr(), 0, t.numel() * dtype_size(dtype)));
-    } else {
-        std::memset(t.data_ptr(), 0, t.numel() * dtype_size(dtype));
+void check_cuda(const Tensor& t, const char* op) {
+    if (!t.is_cuda())
+        throw std::runtime_error(std::string(op) + ": tensor must live on a CUDA device "
+                                 "(call .cuda() first)");
+}
+
+void check_float(const Tensor& t, const char* op) {
+    if (t.dtype() != DType::Float32)
+        throw std::runtime_error(std::string(op) + ": only float32 tensors are supported, got " +
+                                 dtype_name(t.dtype()));
+}
+
+// Host-side strided copy used for CPU tensors
+template<typename T>
+static void host_strided_copy(T* dst, const T* src, const Shape& shape, const Strides& strides) {
+    int64_t n = numel_of(shape);
+    int nd = static_cast<int>(shape.size());
+    for (int64_t i = 0; i < n; ++i) {
+        int64_t rem = i, off = 0;
+        for (int d = nd - 1; d >= 0; --d) {
+            off += (rem % shape[d]) * strides[d];
+            rem /= shape[d];
+        }
+        dst[i] = src[off];
     }
+}
+
+// Materialize any (possibly strided) tensor into a fresh contiguous tensor
+Tensor materialize(const Tensor& src) {
+    Tensor dst = Tensor::empty(src.shape(), src.dtype(), src.device());
+    int64_t n = src.numel();
+    if (n == 0) return dst;
+
+    if (src.is_cuda()) {
+        auto shape   = detail::to_dim_array(src.shape());
+        auto strides = detail::to_dim_array(src.strides());
+        int nd = static_cast<int>(src.ndim());
+        if (src.dtype() == DType::Int32) {
+            kernels::strided_copy_kernel<int32_t><<<kernels::grid1d(n), kernels::kBlockSize>>>(
+                dst.data<int32_t>(), src.data<int32_t>(), shape, strides, nd, n);
+        } else if (dtype_size(src.dtype()) == 4) {
+            kernels::strided_copy_kernel<float><<<kernels::grid1d(n), kernels::kBlockSize>>>(
+                dst.data<float>(), src.data<float>(), shape, strides, nd, n);
+        } else if (dtype_size(src.dtype()) == 2) {
+            kernels::strided_copy_kernel<uint16_t><<<kernels::grid1d(n), kernels::kBlockSize>>>(
+                dst.data<uint16_t>(), src.data<uint16_t>(), shape, strides, nd, n);
+        } else {
+            kernels::strided_copy_kernel<uint8_t><<<kernels::grid1d(n), kernels::kBlockSize>>>(
+                dst.data<uint8_t>(), src.data<uint8_t>(), shape, strides, nd, n);
+        }
+        CUDA_CHECK_LAST();
+    } else {
+        size_t esz = dtype_size(src.dtype());
+        if (esz == 4)      host_strided_copy(static_cast<uint32_t*>(dst.data_ptr()),
+                                             static_cast<const uint32_t*>(src.data_ptr()),
+                                             src.shape(), src.strides());
+        else if (esz == 2) host_strided_copy(static_cast<uint16_t*>(dst.data_ptr()),
+                                             static_cast<const uint16_t*>(src.data_ptr()),
+                                             src.shape(), src.strides());
+        else               host_strided_copy(static_cast<uint8_t*>(dst.data_ptr()),
+                                             static_cast<const uint8_t*>(src.data_ptr()),
+                                             src.shape(), src.strides());
+    }
+    return dst;
+}
+
+// Raw device-to-device / host copy of identically shaped contiguous tensors
+void raw_copy(const Tensor& dst, const Tensor& src) {
+    size_t bytes = static_cast<size_t>(src.numel()) * dtype_size(src.dtype());
+    if (bytes == 0) return;
+    cudaMemcpyKind kind;
+    if (dst.device().is_cuda() && src.device().is_cuda())      kind = cudaMemcpyDeviceToDevice;
+    else if (dst.device().is_cuda() && src.device().is_cpu())  kind = cudaMemcpyHostToDevice;
+    else if (dst.device().is_cpu()  && src.device().is_cuda()) kind = cudaMemcpyDeviceToHost;
+    else {
+        std::memcpy(dst.data_ptr(), src.data_ptr(), bytes);
+        return;
+    }
+    CUDA_CHECK(cudaMemcpy(dst.data_ptr(), src.data_ptr(), bytes, kind));
+}
+
+unsigned long long next_seed() {
+    static std::mt19937_64 gen(std::random_device{}());
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lock(mu);
+    return gen();
+}
+
+void manual_seed(unsigned long long seed);
+
+} // namespace detail
+
+// A user-settable RNG seed (0 = nondeterministic)
+namespace {
+unsigned long long g_seed = 0;
+unsigned long long g_counter = 0;
+}
+
+namespace detail {
+void manual_seed(unsigned long long seed) { g_seed = seed; g_counter = 0; }
+unsigned long long rng_seed() {
+    if (g_seed == 0) return next_seed();
+    return g_seed * 6364136223846793005ULL + (++g_counter);
+}
+} // namespace detail
+
+// ===============================================================
+// Factories
+// ===============================================================
+Tensor Tensor::empty(const Shape& shape, DType dtype, Device device) {
+    return Tensor(std::make_shared<TensorImpl>(shape, dtype, device));
+}
+
+Tensor Tensor::zeros(const Shape& shape, DType dtype, Device device) {
+    Tensor t = empty(shape, dtype, device);
+    size_t bytes = static_cast<size_t>(t.numel()) * dtype_size(dtype);
+    if (bytes) {
+        if (device.is_cuda()) CUDA_CHECK(cudaMemset(t.data_ptr(), 0, bytes));
+        else                  std::memset(t.data_ptr(), 0, bytes);
+    }
+    return t;
+}
+
+Tensor Tensor::full(const Shape& shape, float value, DType dtype, Device device) {
+    Tensor t = empty(shape, dtype, device);
+    t.fill_(value);
     return t;
 }
 
 Tensor Tensor::ones(const Shape& shape, DType dtype, Device device) {
-    auto t = zeros(shape, dtype, device);
-    // Fill with 1.0 via kernel
-    if (device.is_cuda() && dtype == DType::Float32) {
-        int64_t n = t.numel();
-        kernels::elementwise_scalar_kernel<float, kernels::FillOp>
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            t.data<float>(), t.data<float>(), 1.f, n, kernels::FillOp{1.f});
-    }
-    return t;
+    return full(shape, 1.f, dtype, device);
 }
 
 Tensor Tensor::rand(const Shape& shape, DType dtype, Device device) {
-    auto t = empty(shape, dtype, device);
-    if (device.is_cuda() && dtype == DType::Float32) {
-        int64_t n = t.numel();
-        static std::random_device rd;
-        static std::mt19937_64 gen(rd());
-        unsigned long long seed = gen();
-        kernels::uniform_random_kernel
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            t.data<float>(), n, seed);
-    }
+    Tensor t = empty(shape, dtype, device);
+    t.uniform_(0.f, 1.f);
     return t;
 }
 
 Tensor Tensor::randn(const Shape& shape, DType dtype, Device device) {
-    auto t = empty(shape, dtype, device);
-    if (device.is_cuda() && dtype == DType::Float32) {
-        int64_t n = t.numel();
-        static std::random_device rd;
-        static std::mt19937_64 gen(rd());
-        unsigned long long seed = gen();
-        kernels::normal_random_kernel
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            t.data<float>(), n, 0.f, 1.f, seed);
-    }
+    Tensor t = empty(shape, dtype, device);
+    t.normal_(0.f, 1.f);
     return t;
 }
 
+Tensor Tensor::randint(int64_t low, int64_t high, const Shape& shape, DType dtype, Device device) {
+    if (high <= low) throw std::runtime_error("randint: high must be greater than low");
+    Tensor t = empty(shape, dtype, device);
+    int64_t n = t.numel();
+    if (n == 0) return t;
+    if (device.is_cuda() && dtype == DType::Int32) {
+        kernels::randint_kernel<<<kernels::grid1d(n), kernels::kBlockSize>>>(
+            t.data<int32_t>(), n, low, high, detail::rng_seed());
+        CUDA_CHECK_LAST();
+        return t;
+    }
+    // CPU / other dtypes: generate on the host
+    std::mt19937_64 gen(detail::rng_seed());
+    std::uniform_int_distribution<int64_t> dist(low, high - 1);
+    if (dtype == DType::Int32) {
+        std::vector<int32_t> host(n);
+        for (auto& v : host) v = static_cast<int32_t>(dist(gen));
+        return from_data(host.data(), shape, dtype, Device::cpu(), device);
+    }
+    std::vector<float> host(n);
+    for (auto& v : host) v = static_cast<float>(dist(gen));
+    return from_data(host.data(), shape, dtype, Device::cpu(), device);
+}
+
 Tensor Tensor::from_data(const void* data, const Shape& shape, DType dtype,
-                          Device src_device, Device dst_device) {
-    auto t = empty(shape, dtype, dst_device);
-    size_t bytes = t.numel() * dtype_size(dtype);
+                         Device src_device, Device dst_device) {
+    Tensor t = empty(shape, dtype, dst_device);
+    size_t bytes = static_cast<size_t>(t.numel()) * dtype_size(dtype);
+    if (!bytes) return t;
     if (dst_device.is_cuda()) {
-        cudaMemcpyKind kind = src_device.is_cuda()
-            ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+        cudaMemcpyKind kind = src_device.is_cuda() ? cudaMemcpyDeviceToDevice
+                                                   : cudaMemcpyHostToDevice;
         CUDA_CHECK(cudaMemcpy(t.data_ptr(), data, bytes, kind));
+    } else if (src_device.is_cuda()) {
+        CUDA_CHECK(cudaMemcpy(t.data_ptr(), data, bytes, cudaMemcpyDeviceToHost));
     } else {
         std::memcpy(t.data_ptr(), data, bytes);
     }
@@ -165,556 +337,314 @@ Tensor Tensor::from_data(const void* data, const Shape& shape, DType dtype,
 }
 
 Tensor Tensor::arange(float start, float stop, float step, DType dtype, Device device) {
+    if (step == 0.f) throw std::runtime_error("arange: step must be non-zero");
     int64_t n = static_cast<int64_t>(std::ceil((stop - start) / step));
-    auto t = empty({n}, dtype, device);
-    if (device.is_cuda() && dtype == DType::Float32) {
-        // Fill on CPU then copy
-        std::vector<float> host(n);
-        for (int64_t i = 0; i < n; ++i) host[i] = start + i * step;
-        CUDA_CHECK(cudaMemcpy(t.data_ptr(), host.data(), n * sizeof(float),
-                              cudaMemcpyHostToDevice));
+    if (n < 0) n = 0;
+    if (dtype == DType::Int32) {
+        std::vector<int32_t> host(n);
+        for (int64_t i = 0; i < n; ++i) host[i] = static_cast<int32_t>(start + i * step);
+        return from_data(host.data(), {n}, dtype, Device::cpu(), device);
     }
-    return t;
+    std::vector<float> host(n);
+    for (int64_t i = 0; i < n; ++i) host[i] = start + i * step;
+    return from_data(host.data(), {n}, dtype, Device::cpu(), device);
 }
 
-// ---------------------------------------------------------------
-// Device/dtype transfer
-// ---------------------------------------------------------------
+Tensor Tensor::scalar(float value, Device device) {
+    return from_data(&value, {1}, DType::Float32, Device::cpu(), device);
+}
+
+Tensor Tensor::empty_like(const Tensor& o) { return empty(o.shape(), o.dtype(), o.device()); }
+Tensor Tensor::zeros_like(const Tensor& o) { return zeros(o.shape(), o.dtype(), o.device()); }
+Tensor Tensor::ones_like(const Tensor& o)  { return ones(o.shape(), o.dtype(), o.device()); }
+
+// ===============================================================
+// Autograd plumbing
+// ===============================================================
+Tensor& Tensor::set_requires_grad(bool v) {
+    if (v && dtype() != DType::Float32)
+        throw std::runtime_error("only float32 tensors can require gradients");
+    impl_->requires_grad = v;
+    if (!v) impl_->grad_fn = nullptr;
+    return *this;
+}
+
+Tensor Tensor::grad() const {
+    if (!impl_ || !impl_->grad) return Tensor();
+    return *impl_->grad;
+}
+
+void Tensor::set_grad(const Tensor& g) {
+    impl_->grad = g.defined() ? std::make_shared<Tensor>(g) : nullptr;
+}
+
+void Tensor::backward(const Tensor& grad, bool retain_graph) const {
+    autograd::Engine::instance().run_backward(*this, grad, retain_graph);
+}
+
+Tensor Tensor::detach() const {
+    auto impl = std::make_shared<TensorImpl>(shape(), strides(), dtype(), device(),
+                                             impl_->storage(), impl_->storage_offset());
+    impl->requires_grad = false;
+    impl->name = impl_->name;
+    return Tensor(impl);
+}
+
+Tensor& Tensor::detach_() {
+    impl_->requires_grad = false;
+    impl_->grad_fn = nullptr;
+    return *this;
+}
+
+// ===============================================================
+// Device / dtype conversion
+// ===============================================================
 Tensor Tensor::to(Device dev) const {
     if (device() == dev) return *this;
-    auto dst = Tensor::empty(shape(), dtype(), dev);
-    size_t bytes = numel() * dtype_size(dtype());
-    cudaMemcpyKind kind;
-    if (device().is_cpu() && dev.is_cuda())      kind = cudaMemcpyHostToDevice;
-    else if (device().is_cuda() && dev.is_cpu()) kind = cudaMemcpyDeviceToHost;
-    else                                          kind = cudaMemcpyDeviceToDevice;
-    CUDA_CHECK(cudaMemcpy(dst.data_ptr(), data_ptr(), bytes, kind));
+    Tensor src = is_contiguous() ? *this : detail::materialize(*this);
+    Tensor dst = Tensor::empty(src.shape(), src.dtype(), dev);
+    detail::raw_copy(dst, src);
+    dst.impl()->requires_grad = impl_->requires_grad;
     return dst;
 }
 
 Tensor Tensor::to(DType dt) const {
     if (dtype() == dt) return *this;
-    auto dst = Tensor::empty(shape(), dt, device());
+    Tensor src = is_contiguous() ? *this : detail::materialize(*this);
+    Tensor dst = Tensor::empty(shape(), dt, device());
     int64_t n = numel();
-    if (device().is_cuda()) {
-        if (dtype() == DType::Float32 && dt == DType::Float16) {
-            kernels::cast_kernel<float, __half>
-                <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-                dst.data<__half>(), data<float>(), n);
-        } else if (dtype() == DType::Float16 && dt == DType::Float32) {
-            kernels::cast_kernel<__half, float>
-                <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-                dst.data<float>(), data<__half>(), n);
+    if (n == 0) return dst;
+
+    if (!is_cuda()) {
+        // Host conversion path (float32 <-> int32 only)
+        if (dtype() == DType::Float32 && dt == DType::Int32) {
+            const float* s = src.data<float>();
+            int32_t* d = dst.data<int32_t>();
+            for (int64_t i = 0; i < n; ++i) d[i] = static_cast<int32_t>(s[i]);
+            return dst;
         }
-        // More casts can be added similarly
+        if (dtype() == DType::Int32 && dt == DType::Float32) {
+            const int32_t* s = src.data<int32_t>();
+            float* d = dst.data<float>();
+            for (int64_t i = 0; i < n; ++i) d[i] = static_cast<float>(s[i]);
+            return dst;
+        }
+        throw std::runtime_error("unsupported CPU dtype conversion: " +
+                                 dtype_name(dtype()) + " -> " + dtype_name(dt));
     }
+
+    int grid = kernels::grid1d(n), block = kernels::kBlockSize;
+    if (dtype() == DType::Float32 && dt == DType::Float16)
+        kernels::cast_f32_to_f16<<<grid, block>>>(dst.data<__half>(), src.data<float>(), n);
+    else if (dtype() == DType::Float16 && dt == DType::Float32)
+        kernels::cast_f16_to_f32<<<grid, block>>>(dst.data<float>(), src.data<__half>(), n);
+    else if (dtype() == DType::Float32 && dt == DType::BFloat16)
+        kernels::cast_f32_to_bf16<<<grid, block>>>(dst.data<__nv_bfloat16>(), src.data<float>(), n);
+    else if (dtype() == DType::BFloat16 && dt == DType::Float32)
+        kernels::cast_bf16_to_f32<<<grid, block>>>(dst.data<float>(), src.data<__nv_bfloat16>(), n);
+    else if (dtype() == DType::Float32 && dt == DType::Int32)
+        kernels::cast_kernel<float, int32_t><<<grid, block>>>(dst.data<int32_t>(), src.data<float>(), n);
+    else if (dtype() == DType::Int32 && dt == DType::Float32)
+        kernels::cast_kernel<int32_t, float><<<grid, block>>>(dst.data<float>(), src.data<int32_t>(), n);
+    else
+        throw std::runtime_error("unsupported dtype conversion: " +
+                                 dtype_name(dtype()) + " -> " + dtype_name(dt));
+    CUDA_CHECK_LAST();
     return dst;
 }
 
-// ---------------------------------------------------------------
-// View / reshape
-// ---------------------------------------------------------------
-Tensor Tensor::reshape(const Shape& new_shape) const {
-    // Compute size and verify
-    int64_t total = numel();
-    int64_t inferred = 1;
-    int infer_idx = -1;
-    for (int i = 0; i < (int)new_shape.size(); ++i) {
-        if (new_shape[i] == -1) { infer_idx = i; continue; }
-        inferred *= new_shape[i];
-    }
-    Shape actual = new_shape;
-    if (infer_idx >= 0) actual[infer_idx] = total / inferred;
-
-    if (!is_contiguous()) return contiguous().reshape(actual);
-
-    auto strides = compute_contiguous_strides(actual);
-    auto new_impl = std::make_shared<TensorImpl>(
-        actual, strides, dtype(), device(),
-        impl_->storage(), impl_->storage_offset());
-    new_impl->requires_grad  = impl_->requires_grad;
-    new_impl->grad_fn        = impl_->grad_fn;
-    return Tensor(new_impl);
-}
-
-Tensor Tensor::view(const Shape& shape) const { return reshape(shape); }
-
-Tensor Tensor::contiguous() const {
-    if (is_contiguous()) return *this;
-    auto dst = Tensor::empty(shape(), dtype(), device());
-    // Simple element-wise copy respecting strides would go here
-    // For now, use cudaMemcpy for contiguous source
-    CUDA_CHECK(cudaMemcpy(dst.data_ptr(), data_ptr(),
-                          numel() * dtype_size(dtype()),
-                          device().is_cuda() ? cudaMemcpyDeviceToDevice
-                                             : cudaMemcpyHostToHost));
-    return dst;
-}
-
-Tensor Tensor::transpose(int dim0, int dim1) const {
-    int ndim = static_cast<int>(shape().size());
-    if (dim0 < 0) dim0 += ndim;
-    if (dim1 < 0) dim1 += ndim;
-    Shape new_shape   = shape();
-    Strides new_strides = strides();
-    std::swap(new_shape[dim0],   new_shape[dim1]);
-    std::swap(new_strides[dim0], new_strides[dim1]);
-    auto new_impl = std::make_shared<TensorImpl>(
-        new_shape, new_strides, dtype(), device(),
-        impl_->storage(), impl_->storage_offset());
-    return Tensor(new_impl);
-}
-
-Tensor Tensor::permute(const std::vector<int>& dims) const {
-    Shape   new_shape(dims.size());
-    Strides new_strides(dims.size());
-    for (int i = 0; i < (int)dims.size(); ++i) {
-        new_shape[i]   = shape()[dims[i]];
-        new_strides[i] = strides()[dims[i]];
-    }
-    auto new_impl = std::make_shared<TensorImpl>(
-        new_shape, new_strides, dtype(), device(),
-        impl_->storage(), impl_->storage_offset());
-    return Tensor(new_impl);
-}
-
-Tensor Tensor::unsqueeze(int dim) const {
-    int ndim = static_cast<int>(shape().size());
-    if (dim < 0) dim += ndim + 1;
-    Shape   new_shape   = shape();
-    Strides new_strides = strides();
-    int64_t s = (dim < ndim) ? strides()[dim] * shape()[dim] : 1;
-    new_shape.insert(new_shape.begin() + dim, 1);
-    new_strides.insert(new_strides.begin() + dim, s);
-    auto new_impl = std::make_shared<TensorImpl>(
-        new_shape, new_strides, dtype(), device(),
-        impl_->storage(), impl_->storage_offset());
-    return Tensor(new_impl);
-}
-
-Tensor Tensor::squeeze(int dim) const {
-    Shape   new_shape;
-    Strides new_strides;
-    for (int i = 0; i < ndim(); ++i) {
-        if (dim >= 0 && i != dim) {
-            new_shape.push_back(shape()[i]);
-            new_strides.push_back(strides()[i]);
-        } else if (dim < 0 && shape()[i] != 1) {
-            new_shape.push_back(shape()[i]);
-            new_strides.push_back(strides()[i]);
-        }
-    }
-    if (new_shape.empty()) new_shape.push_back(1);
-    auto new_impl = std::make_shared<TensorImpl>(
-        new_shape, new_strides, dtype(), device(),
-        impl_->storage(), impl_->storage_offset());
-    return Tensor(new_impl);
-}
-
-Tensor Tensor::flatten(int start, int end) const {
-    if (end < 0) end += static_cast<int>(ndim());
-    Shape new_shape;
-    int64_t flat = 1;
-    for (int i = 0; i < ndim(); ++i) {
-        if (i >= start && i <= end) flat *= shape()[i];
-        else if (i == start)       new_shape.push_back(flat);
-        else if (i < start || i > end) new_shape.push_back(shape()[i]);
-    }
-    new_shape.insert(new_shape.begin() + start, flat);
-    // Remove duplicates from the logic above
-    new_shape.clear();
-    for (int i = 0; i < start; ++i) new_shape.push_back(shape()[i]);
-    new_shape.push_back(flat);
-    for (int i = end + 1; i < ndim(); ++i) new_shape.push_back(shape()[i]);
-    return reshape(new_shape);
-}
-
-// ---------------------------------------------------------------
-// In-place operations
-// ---------------------------------------------------------------
+// ===============================================================
+// In-place operations (not tracked by autograd)
+// ===============================================================
 Tensor& Tensor::fill_(float val) {
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        int64_t n = numel();
-        kernels::elementwise_scalar_kernel<float, kernels::FillOp>
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            data<float>(), data<float>(), val, n, kernels::FillOp{val});
+    int64_t n = numel();
+    if (n == 0) return *this;
+    if (!is_contiguous())
+        throw std::runtime_error("fill_: tensor must be contiguous");
+    if (is_cuda()) {
+        int grid = kernels::grid1d(n), block = kernels::kBlockSize;
+        switch (dtype()) {
+            case DType::Float32:
+                kernels::fill_kernel<float><<<grid, block>>>(data<float>(), val, n); break;
+            case DType::Int32:
+                kernels::fill_kernel<int32_t><<<grid, block>>>(data<int32_t>(),
+                    static_cast<int32_t>(val), n); break;
+            default:
+                throw std::runtime_error("fill_: unsupported dtype " + dtype_name(dtype()));
+        }
+        CUDA_CHECK_LAST();
+    } else {
+        if (dtype() == DType::Float32) {
+            float* p = data<float>();
+            for (int64_t i = 0; i < n; ++i) p[i] = val;
+        } else if (dtype() == DType::Int32) {
+            int32_t* p = data<int32_t>();
+            for (int64_t i = 0; i < n; ++i) p[i] = static_cast<int32_t>(val);
+        } else {
+            throw std::runtime_error("fill_: unsupported dtype " + dtype_name(dtype()));
+        }
     }
     return *this;
 }
 
-Tensor& Tensor::zero_() { return fill_(0.f); }
+Tensor& Tensor::zero_() {
+    size_t bytes = static_cast<size_t>(numel()) * dtype_size(dtype());
+    if (!bytes) return *this;
+    if (!is_contiguous()) return fill_(0.f);
+    if (is_cuda()) CUDA_CHECK(cudaMemset(data_ptr(), 0, bytes));
+    else           std::memset(data_ptr(), 0, bytes);
+    return *this;
+}
 
 Tensor& Tensor::copy_(const Tensor& src) {
-    assert(numel() == src.numel());
-    size_t bytes = numel() * dtype_size(dtype());
-    cudaMemcpyKind kind = cudaMemcpyHostToHost;
-    if (device().is_cuda() && src.device().is_cuda())    kind = cudaMemcpyDeviceToDevice;
-    else if (device().is_cuda() && src.device().is_cpu()) kind = cudaMemcpyHostToDevice;
-    else if (device().is_cpu() && src.device().is_cuda()) kind = cudaMemcpyDeviceToHost;
-    CUDA_CHECK(cudaMemcpy(data_ptr(), src.data_ptr(), bytes, kind));
+    if (numel() != src.numel())
+        throw std::runtime_error("copy_: element count mismatch (" +
+                                 std::to_string(numel()) + " vs " + std::to_string(src.numel()) + ")");
+    Tensor s = src.is_contiguous() ? src : detail::materialize(src);
+    if (s.dtype() != dtype()) s = s.to(dtype());
+    if (!is_contiguous())
+        throw std::runtime_error("copy_: destination must be contiguous");
+    detail::raw_copy(*this, s);
     return *this;
 }
 
-// ---------------------------------------------------------------
-// Arithmetic operations (binary, via CUDA kernels)
-// ---------------------------------------------------------------
-#define IMPL_BINARY_OP(func_name, Op)                                       \
-Tensor Tensor::func_name(const Tensor& o) const {                           \
-    assert(numel() == o.numel() && "Shape mismatch in " #func_name);        \
-    auto out = Tensor::empty(shape(), dtype(), device());                   \
-    int64_t n = numel();                                                    \
-    if (device().is_cuda() && dtype() == DType::Float32) {                 \
-        kernels::elementwise_binary_kernel<float, kernels::Op>              \
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(                  \
-            out.data<float>(), data<float>(), o.data<float>(), n,           \
-            kernels::Op{});                                                  \
-    }                                                                        \
-    return out;                                                              \
-}
-
-IMPL_BINARY_OP(mul, MulOp)
-IMPL_BINARY_OP(div, DivOp)
-
-Tensor Tensor::add(const Tensor& o, float alpha) const {
-    auto out = Tensor::empty(shape(), dtype(), device());
+Tensor& Tensor::uniform_(float lo, float hi) {
+    detail::check_cuda(*this, "uniform_");
+    detail::check_float(*this, "uniform_");
     int64_t n = numel();
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::axpby_kernel<float>
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            out.data<float>(), data<float>(), o.data<float>(), 1.f, alpha, n);
-    }
-    return out;
+    if (!n) return *this;
+    kernels::uniform_random_kernel<<<kernels::grid1d(n), kernels::kBlockSize>>>(
+        data<float>(), n, lo, hi, detail::rng_seed());
+    CUDA_CHECK_LAST();
+    return *this;
 }
 
-Tensor Tensor::sub(const Tensor& o, float alpha) const {
-    return add(o, -alpha);
-}
-
-Tensor Tensor::operator+(const Tensor& o) const { return add(o); }
-Tensor Tensor::operator-(const Tensor& o) const { return sub(o); }
-Tensor Tensor::operator*(const Tensor& o) const { return mul(o); }
-Tensor Tensor::operator/(const Tensor& o) const { return div(o); }
-
-Tensor Tensor::operator+(float s) const {
-    auto sc = Tensor::empty({}, dtype(), device());
-    if (device().is_cuda()) {
-        CUDA_CHECK(cudaMemcpy(sc.data_ptr(), &s, sizeof(float), cudaMemcpyHostToDevice));
-    }
-    auto scalar_expanded = sc.expand(shape());
-    return add(scalar_expanded);
-}
-
-Tensor Tensor::operator*(float s) const {
-    auto out = Tensor::empty(shape(), dtype(), device());
+Tensor& Tensor::normal_(float mean, float stddev) {
+    detail::check_cuda(*this, "normal_");
+    detail::check_float(*this, "normal_");
     int64_t n = numel();
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::elementwise_scalar_kernel<float, kernels::MulOp>
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            out.data<float>(), data<float>(), s, n, kernels::MulOp{});
-    }
-    return out;
+    if (!n) return *this;
+    kernels::normal_random_kernel<<<kernels::grid1d(n), kernels::kBlockSize>>>(
+        data<float>(), n, mean, stddev, detail::rng_seed());
+    CUDA_CHECK_LAST();
+    return *this;
 }
 
-Tensor Tensor::operator-() const {
-    auto out = Tensor::empty(shape(), dtype(), device());
+Tensor& Tensor::add_(const Tensor& other, float alpha) {
+    detail::check_cuda(*this, "add_");
+    detail::check_float(*this, "add_");
+    if (other.numel() != numel())
+        throw std::runtime_error("add_: shape mismatch " + shape_to_string(shape()) +
+                                 " vs " + shape_to_string(other.shape()));
+    Tensor o = other.is_contiguous() ? other : detail::materialize(other);
     int64_t n = numel();
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::elementwise_unary_kernel<float, kernels::NegOp>
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            out.data<float>(), data<float>(), n, kernels::NegOp{});
-    }
-    return out;
+    kernels::binary_kernel<kernels::AxpbyOp><<<kernels::grid1d(n), kernels::kBlockSize>>>(
+        data<float>(), data<float>(), o.data<float>(), n, kernels::AxpbyOp{1.f, alpha});
+    CUDA_CHECK_LAST();
+    return *this;
 }
 
-Tensor& Tensor::operator+=(const Tensor& o) { *this = add(o); return *this; }
-Tensor& Tensor::operator-=(const Tensor& o) { *this = sub(o); return *this; }
-Tensor& Tensor::operator*=(const Tensor& o) { *this = mul(o); return *this; }
-Tensor& Tensor::operator*=(float s)         { *this = (*this) * s; return *this; }
-
-// ---------------------------------------------------------------
-// Unary ops
-// ---------------------------------------------------------------
-#define IMPL_UNARY_OP(func_name, Op)                                        \
-Tensor Tensor::func_name() const {                                          \
-    auto out = Tensor::empty(shape(), dtype(), device());                   \
-    int64_t n = numel();                                                    \
-    if (device().is_cuda() && dtype() == DType::Float32) {                 \
-        kernels::elementwise_unary_kernel<float, kernels::Op>               \
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(                  \
-            out.data<float>(), data<float>(), n, kernels::Op{});            \
-    }                                                                        \
-    return out;                                                              \
-}
-
-IMPL_UNARY_OP(sqrt, SqrtOp)
-IMPL_UNARY_OP(exp,  ExpOp)
-IMPL_UNARY_OP(log,  LogOp)
-IMPL_UNARY_OP(abs,  AbsOp)
-IMPL_UNARY_OP(neg,  NegOp)
-
-Tensor Tensor::clamp(float lo, float hi) const {
-    auto out = Tensor::empty(shape(), dtype(), device());
+Tensor& Tensor::mul_(float scalar) {
+    detail::check_cuda(*this, "mul_");
+    detail::check_float(*this, "mul_");
     int64_t n = numel();
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::elementwise_unary_kernel<float, kernels::ClampOp>
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            out.data<float>(), data<float>(), n, kernels::ClampOp{lo, hi});
+    kernels::unary_kernel<kernels::MulScalarOp><<<kernels::grid1d(n), kernels::kBlockSize>>>(
+        data<float>(), data<float>(), n, kernels::MulScalarOp{scalar});
+    CUDA_CHECK_LAST();
+    return *this;
+}
+
+// ===============================================================
+// Host access
+// ===============================================================
+float Tensor::item() const {
+    if (numel() != 1)
+        throw std::runtime_error("item(): tensor has " + std::to_string(numel()) + " elements");
+    Tensor c = is_contiguous() ? *this : detail::materialize(*this);
+    if (c.dtype() == DType::Int32) {
+        int32_t v = 0;
+        if (c.is_cuda()) CUDA_CHECK(cudaMemcpy(&v, c.data_ptr(), sizeof(int32_t), cudaMemcpyDeviceToHost));
+        else             v = *c.data<int32_t>();
+        return static_cast<float>(v);
     }
-    return out;
+    Tensor f = (c.dtype() == DType::Float32) ? c : c.to(DType::Float32);
+    float v = 0.f;
+    if (f.is_cuda()) CUDA_CHECK(cudaMemcpy(&v, f.data_ptr(), sizeof(float), cudaMemcpyDeviceToHost));
+    else             v = *f.data<float>();
+    return v;
 }
 
-Tensor Tensor::pow(float e) const {
-    auto out = Tensor::empty(shape(), dtype(), device());
-    int64_t n = numel();
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::elementwise_unary_kernel<float, kernels::PowOp>
-            <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-            out.data<float>(), data<float>(), n, kernels::PowOp{e});
+std::vector<float> Tensor::to_vector() const {
+    Tensor c = is_contiguous() ? *this : detail::materialize(*this);
+    if (c.dtype() != DType::Float32) c = c.to(DType::Float32);
+    std::vector<float> host(static_cast<size_t>(c.numel()));
+    if (!host.empty()) {
+        if (c.is_cuda())
+            CUDA_CHECK(cudaMemcpy(host.data(), c.data_ptr(), host.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+        else
+            std::memcpy(host.data(), c.data_ptr(), host.size() * sizeof(float));
     }
-    return out;
+    return host;
 }
 
-// ---------------------------------------------------------------
-// Matrix multiply
-// ---------------------------------------------------------------
-Tensor Tensor::matmul(const Tensor& o) const {
-    assert(ndim() == 2 && o.ndim() == 2);
-    int M = size(0), K = size(1), N = o.size(1);
-    assert(K == o.size(0));
-    auto out = Tensor::empty({M, N}, dtype(), device());
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::launch_sgemm(
-            out.data<float>(), data<float>(), o.data<float>(),
-            M, N, K, 1.f, 0.f);
+std::vector<int32_t> Tensor::to_int_vector() const {
+    Tensor c = is_contiguous() ? *this : detail::materialize(*this);
+    if (c.dtype() != DType::Int32) c = c.to(DType::Int32);
+    std::vector<int32_t> host(static_cast<size_t>(c.numel()));
+    if (!host.empty()) {
+        if (c.is_cuda())
+            CUDA_CHECK(cudaMemcpy(host.data(), c.data_ptr(), host.size() * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost));
+        else
+            std::memcpy(host.data(), c.data_ptr(), host.size() * sizeof(int32_t));
     }
-    return out;
+    return host;
 }
 
-Tensor Tensor::bmm(const Tensor& o) const {
-    assert(ndim() == 3 && o.ndim() == 3);
-    int B = size(0), M = size(1), K = size(2), N = o.size(2);
-    auto out = Tensor::empty({B, M, N}, dtype(), device());
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::launch_batched_sgemm(
-            out.data<float>(), data<float>(), o.data<float>(),
-            B, M, N, K, 1.f, 0.f);
+// ===============================================================
+// Formatting
+// ===============================================================
+namespace {
+void format_recursive(std::ostringstream& oss, const std::vector<float>& data,
+                      const Shape& shape, const Strides& strides, int dim,
+                      int64_t offset, int max_entries) {
+    if (dim == static_cast<int>(shape.size())) {
+        oss << std::setprecision(4) << data[offset];
+        return;
     }
-    return out;
-}
-
-// ---------------------------------------------------------------
-// Reductions
-// ---------------------------------------------------------------
-Tensor Tensor::sum(int dim, bool keepdim) const {
-    if (dim == -1) {
-        auto out = Tensor::zeros({1}, dtype(), device());
-        int64_t n = numel();
-        if (device().is_cuda() && dtype() == DType::Float32) {
-            kernels::reduce_sum_kernel<float>
-                <<<kernels::grid1d(n), kernels::kBlockSize>>>(
-                out.data<float>(), data<float>(), n);
-        }
-        return keepdim ? out.reshape(Shape(ndim(), 1)) : out;
+    oss << "[";
+    int64_t n = shape[dim];
+    int64_t limit = std::min<int64_t>(n, max_entries);
+    for (int64_t i = 0; i < limit; ++i) {
+        if (i) oss << ", ";
+        format_recursive(oss, data, shape, strides, dim + 1, offset + i * strides[dim], max_entries);
     }
-    // Dim-wise reduction
-    Shape out_shape = shape();
-    out_shape[dim] = 1;
-    auto out = Tensor::zeros(out_shape, dtype(), device());
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        // Reshape to [M, N] where N = shape[dim]
-        int M = 1, N = size(dim);
-        for (int i = 0; i < ndim(); ++i) if (i != dim) M *= size(i);
-        // Simplified: assumes dim is last
-        kernels::row_reduce_sum_kernel<float>
-            <<<M, kernels::kBlockSize>>>(
-            out.data<float>(), data<float>(), M, N);
-    }
-    if (!keepdim) out = out.squeeze(dim);
-    return out;
+    if (limit < n) oss << ", ...";
+    oss << "]";
 }
+} // namespace
 
-Tensor Tensor::mean(int dim, bool keepdim) const {
-    auto s = sum(dim, keepdim);
-    float n = (dim == -1) ? (float)numel() : (float)size(dim);
-    return s * (1.f / n);
-}
-
-Tensor Tensor::max(int dim, bool keepdim) const {
-    if (dim == -1) dim = static_cast<int>(ndim()) - 1;
-    int M = 1, N = size(dim);
-    for (int i = 0; i < ndim(); ++i) if (i != dim) M *= size(i);
-    Shape out_shape = shape();
-    out_shape[dim] = 1;
-    auto out = Tensor::empty(out_shape, dtype(), device());
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::row_reduce_max_kernel<float>
-            <<<M, kernels::kBlockSize>>>(
-            out.data<float>(), nullptr, data<float>(), M, N);
-    }
-    if (!keepdim) out = out.squeeze(dim);
-    return out;
-}
-
-Tensor Tensor::argmax(int dim) const {
-    if (dim < 0) dim += static_cast<int>(ndim());
-    int M = 1, N = size(dim);
-    for (int i = 0; i < ndim(); ++i) if (i != dim) M *= size(i);
-    Shape out_shape = shape();
-    out_shape[dim] = 1;
-    auto out_idx = Tensor::empty(out_shape, DType::Int32, device());
-    if (device().is_cuda() && dtype() == DType::Float32) {
-        kernels::row_reduce_max_kernel<float>
-            <<<M, kernels::kBlockSize>>>(
-            nullptr, out_idx.data<int>(), data<float>(), M, N);
-    }
-    return out_idx.squeeze(dim);
-}
-
-// ---------------------------------------------------------------
-// Clone
-// ---------------------------------------------------------------
-Tensor Tensor::clone() const {
-    auto dst = Tensor::empty(shape(), dtype(), device());
-    dst.copy_(*this);
-    if (impl_->requires_grad) dst.set_requires_grad(true);
-    return dst;
-}
-
-Tensor Tensor::detach() const {
-    auto new_impl = std::make_shared<TensorImpl>(
-        shape(), strides(), dtype(), device(),
-        impl_->storage(), impl_->storage_offset());
-    new_impl->requires_grad = false;
-    new_impl->grad_fn       = nullptr;
-    return Tensor(new_impl);
-}
-
-// ---------------------------------------------------------------
-// Expand (broadcast without copy)
-// ---------------------------------------------------------------
-Tensor Tensor::expand(const Shape& new_shape) const {
-    int ndim_new = static_cast<int>(new_shape.size());
-    int ndim_src = static_cast<int>(ndim());
-    Shape   es = new_shape;
-    Strides new_strides(ndim_new, 0);
-
-    for (int i = 0; i < ndim_new; ++i) {
-        int j = ndim_src - ndim_new + i;
-        if (j < 0) {
-            new_strides[i] = 0;
-        } else if (shape()[j] == 1) {
-            new_strides[i] = 0;
-        } else {
-            assert(shape()[j] == es[i]);
-            new_strides[i] = strides()[j];
-        }
-    }
-    auto new_impl = std::make_shared<TensorImpl>(
-        es, new_strides, dtype(), device(),
-        impl_->storage(), impl_->storage_offset());
-    return Tensor(new_impl);
-}
-
-// ---------------------------------------------------------------
-// Cat / Stack
-// ---------------------------------------------------------------
-Tensor Tensor::cat(const std::vector<Tensor>& ts, int dim) {
-    assert(!ts.empty());
-    int64_t total = 0;
-    for (auto& t : ts) total += t.size(dim);
-    Shape out_shape = ts[0].shape();
-    out_shape[dim] = total;
-    auto out = Tensor::empty(out_shape, ts[0].dtype(), ts[0].device());
-
-    int64_t offset = 0;
-    for (auto& t : ts) {
-        int64_t slice = t.size(dim);
-        size_t bytes  = t.numel() * dtype_size(t.dtype());
-        // Simplified: assumes contiguous and dim=0 or last dim
-        CUDA_CHECK(cudaMemcpy(
-            static_cast<char*>(out.data_ptr()) + offset * dtype_size(out.dtype()),
-            t.data_ptr(), bytes, cudaMemcpyDeviceToDevice));
-        offset += slice;
-    }
-    return out;
-}
-
-Tensor Tensor::stack(const std::vector<Tensor>& ts, int dim) {
-    std::vector<Tensor> unsqueezed;
-    unsqueezed.reserve(ts.size());
-    for (auto& t : ts) unsqueezed.push_back(t.unsqueeze(dim));
-    return cat(unsqueezed, dim);
-}
-
-// ---------------------------------------------------------------
-// Debug print
-// ---------------------------------------------------------------
 std::string Tensor::str(int max_entries) const {
+    if (!defined()) return "Tensor(undefined)";
     std::ostringstream oss;
-    oss << "Tensor(shape=[";
-    for (int i = 0; i < ndim(); ++i) {
-        if (i > 0) oss << ", ";
-        oss << size(i);
-    }
-    oss << "], dtype=" << dtype_name(dtype())
-        << ", device=" << device().str()
-        << ", requires_grad=" << requires_grad() << ")\n";
+    oss << "Tensor(shape=" << shape_to_string(shape())
+        << ", dtype=" << dtype_name(dtype())
+        << ", device=" << device().str();
+    if (requires_grad()) oss << ", requires_grad=True";
+    if (impl_->grad_fn)  oss << ", grad_fn=" << impl_->grad_fn->name();
+    oss << ")";
 
-    if (numel() <= max_entries && dtype() == DType::Float32 && device().is_cpu()) {
-        const float* p = data<float>();
-        oss << "[";
-        for (int64_t i = 0; i < numel(); ++i) {
-            if (i > 0) oss << ", ";
-            oss << p[i];
-        }
-        oss << "]";
+    if (numel() > 0 && numel() <= 4096 &&
+        (dtype() == DType::Float32 || dtype() == DType::Int32)) {
+        Tensor c = is_contiguous() ? *this : detail::materialize(*this);
+        std::vector<float> host = c.to_vector();
+        oss << "\n";
+        format_recursive(oss, host, c.shape(), contiguous_strides(c.shape()), 0, 0, max_entries);
     }
     return oss.str();
 }
 
-void Tensor::print() const { std::cout << str() << "\n"; }
-
-// ---------------------------------------------------------------
-// Autograd methods
-// ---------------------------------------------------------------
-void Tensor::backward(const Tensor& grad) {
-    autograd::Engine::instance().run_backward(*this, grad);
-}
-
-Tensor& Tensor::grad() const {
-    if (!impl_->grad)
-        throw std::runtime_error("Tensor has no gradient");
-    return *impl_->grad;
-}
-
-Tensor Tensor::detach_() {
-    impl_->requires_grad = false;
-    impl_->grad_fn       = nullptr;
-    return *this;
-}
-
-// ---------------------------------------------------------------
-// Standalone function aliases
-// ---------------------------------------------------------------
-Tensor add(const Tensor& a, const Tensor& b)  { return a.add(b); }
-Tensor sub(const Tensor& a, const Tensor& b)  { return a.sub(b); }
-Tensor mul(const Tensor& a, const Tensor& b)  { return a.mul(b); }
-Tensor div(const Tensor& a, const Tensor& b)  { return a.div(b); }
-Tensor matmul(const Tensor& a, const Tensor& b){ return a.matmul(b); }
-Tensor bmm(const Tensor& a, const Tensor& b)  { return a.bmm(b); }
-Tensor pow(const Tensor& a, float e)           { return a.pow(e); }
-Tensor sqrt(const Tensor& a)                   { return a.sqrt(); }
-Tensor exp(const Tensor& a)                    { return a.exp(); }
-Tensor log(const Tensor& a)                    { return a.log(); }
-Tensor abs(const Tensor& a)                    { return a.abs(); }
-Tensor neg(const Tensor& a)                    { return a.neg(); }
-Tensor clamp(const Tensor& a, float lo, float hi){ return a.clamp(lo, hi); }
-Tensor sum(const Tensor& a, int dim, bool k)   { return a.sum(dim, k); }
-Tensor mean(const Tensor& a, int dim, bool k)  { return a.mean(dim, k); }
-Tensor max(const Tensor& a, int dim, bool k)   { return a.max(dim, k); }
-Tensor cat(const std::vector<Tensor>& ts, int dim)   { return Tensor::cat(ts, dim); }
-Tensor stack(const std::vector<Tensor>& ts, int dim) { return Tensor::stack(ts, dim); }
-Tensor transpose(const Tensor& a, int d0, int d1)    { return a.transpose(d0, d1); }
-Tensor reshape(const Tensor& a, const Shape& shape)  { return a.reshape(shape); }
+void Tensor::print() const { std::cout << str() << std::endl; }
 
 } // namespace novatorch
