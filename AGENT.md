@@ -1,139 +1,123 @@
-# NovaTorch - AI Agent Guide
+# novatorch - agent guide
 
-This file is for AI coding agents (Claude, Copilot, Cursor, etc.) working on the NovaTorch codebase.
+Context for AI coding agents working on this repository. Every directory also
+has a README describing its files; read the one next to the code you are
+changing.
 
-## Project overview
+## Project
 
-NovaTorch is a from-scratch CUDA deep learning framework. The codebase is C++17/CUDA on the backend, Python on the frontend, connected via pybind11.
+A from-scratch CUDA deep learning framework. C++17/CUDA backend, Python
+frontend, pybind11 in between.
 
-**Key constraint:** Any change to `*.cpp`, `*.cu`, `*.cuh`, or `*.h` files requires a rebuild before Python can see the change:
+**Hard constraint:** any change to a `.cpp`, `.cu`, `.cuh` or `.h` file needs a
+rebuild before Python sees it:
+
 ```bash
 cmake --build build --config Release --parallel
 ```
 
 ## Language map
 
-| You see in Python | Lives in |
-|---|---|
-| `nt.Tensor` | `core/tensor.h`, `core/tensor.cu` |
-| `nt.Linear`, `nt.Conv2d`, etc. | `nn/layers/*.h` |
-| `nt.ReLU`, `nt.GELU`, etc. | `nn/activations/activations.h` |
-| `nt.CrossEntropyLoss` | `nn/loss/loss.h` |
-| `nt.AdamW`, `nt.SGD` | `nn/optimizers/optimizer.h` |
+| Python symbol | Implementation |
+| --- | --- |
+| `nt.Tensor` | `core/tensor.h`, `core/tensor.cu` (storage/views), `core/ops.cu` (math + autograd) |
+| `nt.functional.*` | `core/ops.h`, `core/functional.cu` |
+| `nt.Linear`, `nt.Conv2d`, ... | `nn/layers/*.h` |
+| `nt.ReLU`, `nt.GELU`, ... | `nn/activations/activations.h` |
+| `nt.CrossEntropyLoss`, ... | `nn/loss/loss.h` |
+| `nt.AdamW`, `nt.SGD`, ... | `nn/optimizers/optimizer.{h,cu}` |
 | `nt.MultiHeadAttention`, `nt.GPT` | `transformer/attention.h`, `transformer/gpt.h` |
-| `nt.JITCompiler` | `compiler/jit.h` |
-| `nt.Profiler` | `profiler/profiler.h` |
-| Grad functions | `autograd/functions.h` |
-| Backward engine | `autograd/engine.cpp` |
-| All Python bindings | `bindings/python_bindings.cpp` |
+| `nt.jit.*` | `compiler/jit.h` |
+| `nt.profiler.*` | `profiler/profiler.h` |
+| backward functions | `autograd/functions.h` |
+| backward engine | `autograd/engine.cpp` |
+| all bindings | `bindings/python_bindings.cpp` |
+| Python-side model base, schedulers, data, save/load | `novatorch/` |
 
-## CUDA kernel files
+## Kernels
 
-| Kernel file | Contains |
-|---|---|
-| `cuda/kernels/elementwise.cuh` | add, mul, relu, gelu, silu, sigmoid, tanh, dropout, cast, random fill |
-| `cuda/kernels/reduction.cuh` | sum, max, softmax, layernorm, batchnorm, rmsnorm |
-| `cuda/kernels/matmul.cuh` | SGEMM + Tensor Core WMMA HGEMM + batched BMM |
-| `cuda/kernels/conv.cuh` | Conv2d (direct), depthwise, MaxPool2d, AvgPool2d |
-| `cuda/kernels/flash_attention.cuh` | FlashAttention-2 FP32 + FP16 |
+| File | Contents |
+| --- | --- |
+| `cuda/kernels/common.cuh` | launch config, `DimArray`, warp/block reductions |
+| `cuda/kernels/elementwise.cuh` | unary/binary functors, broadcasting, strided copy, RNG, dropout |
+| `cuda/kernels/reduction.cuh` | full and per-dim reductions, softmax, NLL loss |
+| `cuda/kernels/matmul.cuh` | tiled and register-blocked GEMM, batched GEMM, WMMA |
+| `cuda/kernels/conv.cuh` | im2col/col2im, max/avg pooling |
+| `cuda/kernels/indexing.cuh` | embedding, index_select, one_hot |
+| `cuda/kernels/optim.cuh` | fused SGD/Adam/RMSprop steps, grad clipping |
+| `cuda/kernels/flash_attention.cuh` | FlashAttention-2 style forward kernel |
 
-## How autograd works
+## Invariants
 
-Every Tensor op calls a function like:
-```cpp
-Tensor Tensor::matmul(const Tensor& other) const {
-    auto out = Tensor::from_data(...);           // compute forward
-    if (requires_grad()) {
-        auto node = std::make_shared<MatMulBackward>();
-        node->saved_a = *this;
-        node->saved_b = other;
-        out.set_grad_fn(node);
-    }
-    return out;
-}
-```
+- `Tensor` is a handle around `shared_ptr<TensorImpl>`; ops return new tensors
+  and never mutate their inputs. The `*_` methods are in-place and deliberately
+  invisible to autograd (they exist for parameters and buffers).
+- Views share storage. Kernels that need dense memory call
+  `detail::materialize()`; elementwise binary ops instead read the operand
+  strides directly (stride 0 = broadcast), so they handle views with no copy.
+- Autograd is attached in the op, not in the layer:
+  `if (any_requires_grad({a, b})) attach_grad_fn(out, node, {a, b});`
+- A backward node's returned gradients line up with `next_edges()`, one per
+  input, and must already be reduced to each input's shape (`reduce_to`).
+- The backward pass runs under `NoGradGuard`: no double backward.
+- `dim = -1` on a reduction means "all dimensions".
+- Compute is float32; int32 is for indices and labels. Anything else must throw
+  a clear error rather than compute garbage.
+- Rank limit is `kMaxDims` (8), matching `DimArray`.
 
-`loss.backward()` calls `autograd::Engine::backward()` which:
-1. Topologically sorts all `AutogradNode`s by `seq_nr` (assigned at creation time)
-2. Calls `node->apply(grad)` in reverse order
-3. Accumulates gradients via `AccumulateGrad` nodes
+## Adding an op
 
-## How JIT works
+1. kernel in `cuda/kernels/*.cuh` (grid-stride, `__restrict__`, `int64_t` counts)
+2. forward launcher in `core/ops.cu` (tensor method) or `core/functional.cu`
+   (`ops::` function), ending with `CUDA_CHECK_LAST()`
+3. backward node in `autograd/functions.h`, saving only what it needs
+4. attach it with `attach_grad_fn`
+5. expose it in `bindings/python_bindings.cpp`
+6. add a numeric gradient check to `tests/test_framework.py` (and
+   `tests/test_tensor_cpp.cpp` if it is core)
+7. rebuild, run both suites
 
-`JITCompiler::execute("relu(add(x, b))", {x, b})`:
-1. Parses the expression string into an AST
-2. Generates inline CUDA device code for the fused kernel
-3. Compiles via NVRTC (CUDA runtime compilation) to PTX
-4. Loads via CUDA Driver API, launches the kernel
-5. Caches result by expression string - second call skips steps 1-4
+## Adding a layer
 
-## Common patterns to follow
-
-### Adding a new activation function
-
-1. Add functor in `cuda/kernels/elementwise.cuh`:
-```cpp
-struct MyActivationOp {
-    __device__ float operator()(float x) const { return ...; }
-    __device__ __half operator()(__half x) const { return __float2half((*this)(__half2float(x))); }
-};
-```
-
-2. Add module in `nn/activations/activations.h`:
-```cpp
-class MyActivation : public Module {
-public:
-    Tensor forward(const Tensor& x) override {
-        return nn::functional::my_activation(x);
-    }
-    std::string name() const override { return "MyActivation"; }
-};
-```
-
-3. Bind in `bindings/python_bindings.cpp`:
-```cpp
-py::class_<nn::MyActivation, nn::Module, std::shared_ptr<nn::MyActivation>>(m, "MyActivation")
-    .def(py::init<>())
-    .def("forward",  [](nn::MyActivation& a, const Tensor& x) { return a.forward(x); })
-    .def("__call__", [](nn::MyActivation& a, const Tensor& x) { return a.forward(x); });
-```
-
-4. Export in `novatorch/__init__.py` and `novatorch/nn/__init__.py`.
+1. header in `nn/layers/` (or `nn/activations/`, `nn/loss/`) that registers
+   parameters and calls an `ops::` function
+2. bind it in `bindings/python_bindings.cpp` with a `std::shared_ptr` holder and
+   `nn::Module` as its base
+3. re-export it in `novatorch/__init__.py` and `novatorch/nn/__init__.py`
+4. test shapes, gradients and (where it makes sense) values against numpy
 
 ## Testing
 
 ```bash
-# Python tests
-python tests/test_framework.py
-
-# C++ tests (build first)
-cmake --build build --target test_tensor --config Release
-./build/Release/test_tensor.exe  # Windows
-
-# Specific example
-python examples/mnist_cnn.py
-python examples/jit_demo.py
+python tests/test_framework.py                            # 25 groups
+cmake --build build --config Release --target test_tensor
+./build/Release/test_tensor.exe                           # 49 checks
 ```
 
-## What NOT to do
+Prefer asserting against an independent reference: numpy, a closed-form value,
+or a central-difference gradient. Never assert that the framework agrees with
+itself.
 
-- Do not modify files in `build/` or `novatorch/__pycache__/`
-- Do not add Python dependencies beyond `numpy` to the core package
-- Do not break the `try: from . import _novatorch_C except ImportError: pass` pattern in Python files - the package must be importable even without the compiled extension
-- Do not use `cudaDeviceSynchronize()` inside kernel implementations (only in test/benchmark code)
-- Do not use `std::cout` inside kernel hot paths - use the profiler
+## Debugging
 
-## Environment requirements
+- Kernel launches are checked with `CUDA_CHECK_LAST()`; a CUDA error surfaces as
+  a C++ exception and then a Python `RuntimeError`.
+- Call `nt.synchronize()` before timing or before reading results in a
+  benchmark.
+- `nt.cuda_memory_stats(0)` reports live/peak/reserved bytes and allocation
+  count; a growing `current_bytes` in a training loop means tensors are being
+  retained (often a saved graph).
+- `print(tensor)` shows shape, dtype, device, `requires_grad` and `grad_fn`.
+- Use `compute-sanitizer` for suspected out-of-bounds writes.
 
-- CUDA Toolkit >= 11.8 on PATH
-- CMake >= 3.20
-- Python >= 3.9 with numpy
-- Windows: Visual Studio 2022 with CUDA workload
-- Linux: gcc/g++ with CUDA toolkit
+## Style
 
-## Rebuild shortcut
+- C++: 4 spaces, `snake_case`, `#pragma once`, trailing-underscore members.
+- CUDA: `__restrict__` pointers, grid-stride loops, `static __global__` in
+  headers.
+- Python: PEP 8, no type annotations required, numpy is the only dependency.
+- Comments explain why, not what. Do not add comments that restate the code.
 
-```bash
-cmake --build build --config Release --parallel $(nproc)  # Linux
-cmake --build build --config Release --parallel           # Windows
-```
+## Do not edit
+
+`build/`, `novatorch/_novatorch_C.*` (generated), `__pycache__/`.

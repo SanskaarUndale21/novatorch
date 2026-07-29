@@ -1,191 +1,114 @@
-﻿"""
-Train a CNN on MNIST using novatorch.
-
-Usage:
-    python examples/mnist_cnn.py
-
-Expected: ~99% accuracy in 5 epochs on CUDA.
 """
+Train a small CNN on MNIST.
+
+    python examples/mnist_cnn.py --epochs 3 --batch-size 128
+
+Downloads MNIST on first run (about 11 MB) into ./data/mnist.
+Expect ~99% test accuracy after 3 epochs on any recent GPU.
+"""
+import argparse
+import os
 import sys
-sys.path.insert(0, ".")
-
 import time
-import numpy as np
 
-import novatorch as tc
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import numpy as np
+import novatorch as nt
 from novatorch.data import DataLoader, MNISTDataset
 
-# -----------------------------------------------------------------------
-# Model definition
-# -----------------------------------------------------------------------
-class CNN(tc.Module):
-    def __init__(self):
+
+class CNN(nt.nn.Module):
+    def __init__(self, dropout=0.25):
         super().__init__()
-        self.conv1  = self.register_module("conv1",  __import__('novatorch._novatorch_C', fromlist=['Conv2d']).Conv2d(1, 32, 3, padding=1))
-        self.conv2  = self.register_module("conv2",  __import__('novatorch._novatorch_C', fromlist=['Conv2d']).Conv2d(32, 64, 3, padding=1))
-        self.pool   = tc.MaxPool2d(2)
-        self.fc1    = tc.Linear(64 * 14 * 14, 128)
-        self.fc2    = tc.Linear(128, 10)
-        self.relu   = tc.ReLU()
-        self.drop   = tc.Dropout(0.5)
+        self.conv1 = nt.Conv2d(1, 16, 3, padding=1)
+        self.conv2 = nt.Conv2d(16, 32, 3, padding=1)
+        self.pool = nt.MaxPool2d(2)
+        self.fc1 = nt.Linear(32 * 7 * 7, 128)
+        self.fc2 = nt.Linear(128, 10)
+        self.dropout = dropout
 
     def forward(self, x):
-        x = self.relu(self.conv1(x))      # [B, 32, 28, 28]
-        x = self.pool(self.relu(self.conv2(x)))  # [B, 64, 14, 14]
-        x = x.flatten(1)                  # [B, 64*14*14]
-        x = self.relu(self.fc1(x))
-        x = self.drop(x)
-        x = self.fc2(x)
-        return x
+        x = self.pool(nt.relu(self.conv1(x)))          # [B, 16, 14, 14]
+        x = self.pool(nt.relu(self.conv2(x)))          # [B, 32,  7,  7]
+        x = x.flatten(1)
+        x = nt.relu(self.fc1(x))
+        x = nt.functional.dropout(x, self.dropout, self.training)
+        return self.fc2(x)
 
 
-def train():
-    print("=" * 60)
-    print("novatorch MNIST CNN Training")
-    print("=" * 60)
+def evaluate(model, loader):
+    model.eval()
+    correct = total = 0
+    with nt.no_grad():
+        for images, labels in loader:
+            preds = model(images).argmax(1)
+            correct += int((preds.numpy() == labels.numpy()).sum())
+            total += labels.numel
+    model.train()
+    return correct / max(total, 1)
 
-    # Check CUDA
-    if not tc.cuda_available():
-        print("Warning: CUDA not available, using CPU fallback")
-        device_str = "cpu"
-    else:
-        device_str = "cuda"
-        print(f"GPU: Available ({tc.num_gpus()} device(s))")
 
-    # Hyperparameters
-    batch_size   = 64
-    lr           = 1e-3
-    num_epochs   = 5
-    log_interval = 100
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--data", default="./data/mnist")
+    parser.add_argument("--save", default="mnist_cnn.npz")
+    args = parser.parse_args()
 
-    # Dataset
-    print("\nLoading MNIST dataset...")
-    try:
-        train_ds = MNISTDataset(root="./data/mnist", train=True,  download=True)
-        test_ds  = MNISTDataset(root="./data/mnist", train=False, download=True)
-    except Exception as e:
-        print(f"MNIST download failed: {e}")
-        print("Using random synthetic data instead")
-        from novatorch.data import RandomDataset
-        train_ds = RandomDataset(5000, (1, 28, 28), 10)
-        test_ds  = RandomDataset(1000, (1, 28, 28), 10)
+    if not nt.cuda_available():
+        print("This example needs a CUDA GPU.")
+        return 1
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
-                               device_str=device_str)
-    test_loader  = DataLoader(test_ds,  batch_size=256, shuffle=False,
-                               device_str=device_str)
+    props = nt.device_properties(0)
+    print(f"novatorch {nt.__version__} on {props['name']} (sm_{props['compute_capability']})")
 
-    print(f"Train: {len(train_ds)} samples | Test: {len(test_ds)} samples")
+    train_set = MNISTDataset(args.data, train=True)
+    test_set = MNISTDataset(args.data, train=False)
+    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True)
+    test_loader = DataLoader(test_set, batch_size=512, shuffle=False)
+    print(f"train: {len(train_set)} images   test: {len(test_set)} images")
 
-    # Model + optimizer + loss
-    model     = CNN()
-    if device_str == "cuda":
-        model.cuda()
-    optimizer = tc.Adam(model, lr=lr)
-    criterion = tc.CrossEntropyLoss()
+    model = CNN()
+    optimizer = nt.Adam(model.parameters(), lr=args.lr)
+    loss_fn = nt.CrossEntropyLoss()
+    scheduler = nt.optim.CosineAnnealingLR(optimizer, T_max=args.epochs * len(train_loader))
+    print(f"model parameters: {model.num_parameters():,}")
 
-    # Enable profiler
-    tc.Profiler.instance().enable()
+    for epoch in range(args.epochs):
+        start = time.time()
+        running = 0.0
+        seen = 0
+        for step, (images, labels) in enumerate(train_loader):
+            logits = model(images)
+            loss = loss_fn(logits, labels)
 
-    print(f"\nModel parameters: {model.num_parameters():,}")
-    print(f"Batch size: {batch_size} | LR: {lr} | Epochs: {num_epochs}")
-    print()
-
-    for epoch in range(num_epochs):
-        model.train()
-        total_loss    = 0.0
-        correct       = 0
-        total         = 0
-        epoch_start   = time.time()
-
-        for batch_idx, (data, target) in enumerate(train_loader):
             optimizer.zero_grad()
-
-            # Forward
-            output = model(data)
-
-            # Loss
-            loss = criterion(output, target)
-
-            # Backward
             loss.backward()
-
-            # Gradient clipping
-            params = model.parameters()
-            tc.functional.relu  # touch functional to avoid import issue
-
-            # Update
+            optimizer.clip_grad_norm(5.0)
             optimizer.step()
+            scheduler.step()
 
-            # Stats (get scalar value)
-            loss_val   = loss.item()
-            total_loss += loss_val
+            running += loss.item()
+            seen += 1
+            if step % 100 == 0:
+                print(f"  epoch {epoch + 1} step {step:4d}/{len(train_loader)}  "
+                      f"loss {loss.item():.4f}  lr {optimizer.get_lr():.2e}")
 
-            # Count correct predictions
-            if device_str == "cuda":
-                pred = output.argmax(-1).cpu().numpy()
-                tgt  = target.cpu().numpy().astype(int)
-            else:
-                pred = output.argmax(-1).numpy()
-                tgt  = target.numpy().astype(int)
+        nt.synchronize()
+        elapsed = time.time() - start
+        acc = evaluate(model, test_loader)
+        print(f"epoch {epoch + 1}/{args.epochs}  avg loss {running / max(seen, 1):.4f}  "
+              f"test accuracy {acc * 100:.2f}%  ({elapsed:.1f}s, "
+              f"{len(train_set) / elapsed:.0f} img/s)")
 
-            correct += (pred == tgt).sum()
-            total   += len(tgt)
-
-            if batch_idx % log_interval == 0:
-                elapsed  = time.time() - epoch_start
-                samples_per_sec = (batch_idx + 1) * batch_size / max(elapsed, 1e-6)
-                acc = 100.0 * correct / max(total, 1)
-                print(f"Epoch {epoch+1}/{num_epochs} "
-                      f"[{batch_idx * batch_size:>5d}/{len(train_ds)}] "
-                      f"Loss: {loss_val:.4f} "
-                      f"Acc: {acc:.1f}% "
-                      f"Speed: {samples_per_sec:.0f} samples/s")
-
-                # Record profiler step
-                tc.Profiler.instance().record_step(loss_val, optimizer.get_lr(),
-                                                    samples_per_sec)
-
-        epoch_time = time.time() - epoch_start
-        train_acc  = 100.0 * correct / max(total, 1)
-        avg_loss   = total_loss / len(train_loader)
-
-        # Evaluation
-        model.eval()
-        test_correct = 0
-        test_total   = 0
-
-        for data, target in test_loader:
-            output = model(data)
-            if device_str == "cuda":
-                pred = output.argmax(-1).cpu().numpy()
-                tgt  = target.cpu().numpy().astype(int)
-            else:
-                pred = output.argmax(-1).numpy()
-                tgt  = target.numpy().astype(int)
-            test_correct += (pred == tgt).sum()
-            test_total   += len(tgt)
-
-        test_acc = 100.0 * test_correct / max(test_total, 1)
-
-        print(f"\n--- Epoch {epoch+1}/{num_epochs} Summary ---")
-        print(f"  Train Loss: {avg_loss:.4f}  Train Acc: {train_acc:.2f}%")
-        print(f"  Test  Acc: {test_acc:.2f}%")
-        print(f"  Time: {epoch_time:.1f}s")
-        print()
-
-    # Print profiler report
-    tc.Profiler.instance().print_report()
-
-    # GPU memory stats
-    if device_str == "cuda":
-        stats = tc.cuda_memory_stats()
-        print(f"Peak VRAM: {stats['peak_bytes'] / 1e6:.1f} MB")
-        print(f"Reserved:  {stats['total_reserved'] / 1e6:.1f} MB")
-
-    print("\nTraining complete!")
-    return model
+    nt.save(model, args.save)
+    print(f"saved weights to {args.save}")
+    print(f"peak GPU memory: {nt.cuda_memory_stats(0)['peak_bytes'] / 1e6:.1f} MB")
+    return 0
 
 
 if __name__ == "__main__":
-    train()
+    sys.exit(main())

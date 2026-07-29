@@ -1,342 +1,192 @@
 # API Reference
 
-## Top-level (`import novatorch as nt`)
+`import novatorch as nt`
 
-### Tensor
+## Creating tensors
 
-```python
-# Factories
-nt.Tensor.empty(shape, dtype=nt.DType.float32, device=Device.cuda())
-nt.Tensor.zeros(shape, dtype=..., device=...)
-nt.Tensor.ones(shape, dtype=..., device=...)
-nt.Tensor.rand(shape, dtype=..., device=...)
-nt.Tensor.randn(shape, dtype=..., device=...)
-nt.Tensor.arange(start, stop, step=1.0, dtype=..., device=...)
-nt.Tensor.from_numpy(array, cuda=True)
-nt.Tensor.cat(tensors, dim=0)
-nt.Tensor.stack(tensors, dim=0)
+| Call | Result |
+| --- | --- |
+| `nt.tensor(data, dtype=None, device=None, requires_grad=False)` | from a numpy array, list or scalar; integer input becomes int32 |
+| `nt.from_numpy(array)` | alias of `tensor` |
+| `nt.zeros(*shape)`, `nt.ones(*shape)` | filled tensors |
+| `nt.randn(*shape)`, `nt.rand(*shape)` | normal / uniform |
+| `nt.arange(start, stop=None, step=1)` | range |
+| `nt.randint(low, high, shape)` | int32 tensor |
+| `nt.Tensor.full(shape, value)` | constant |
+| `nt.cat(tensors, dim=0)`, `nt.stack(tensors, dim=0)` | joining |
 
-# Properties
-t.shape       -> list[int]
-t.dtype       -> DType
-t.device      -> Device
-t.ndim        -> int
-t.numel       -> int
-t.requires_grad  -> bool (settable)
+All of them take `dtype=` and `device=` and default to float32 on `cuda:0`.
 
-# Math ops
-t + other    t - other    t * other    t / other    -t
-t.add(other, alpha=1.0)
-t.sub(other, alpha=1.0)
-t.mul(other)
-t.div(other)
-t.matmul(other)    t @ other
-t.mm(other)        # 2D matmul
-t.bmm(other)       # batched matmul [B, M, K] x [B, K, N]
-t.pow(exp)
-t.sqrt()
-t.exp()
-t.log()
-t.abs()
-t.neg()
-t.clamp(min, max)
+## Tensor
 
-# Reductions
-t.sum(dim=-1, keepdim=False)
-t.mean(dim=-1, keepdim=False)
-t.max(dim=-1, keepdim=False)
-t.argmax(dim=-1)
+**Properties** - `shape`, `strides`, `dtype`, `device`, `ndim`, `numel`,
+`requires_grad`, `grad`, `grad_fn`, `is_leaf`, `name`.
 
-# Shape
-t.reshape(shape)
-t.view(shape)
-t.squeeze(dim=-1)
-t.unsqueeze(dim)
-t.flatten(start=0, end=-1)
-t.transpose(dim0, dim1)
-t.permute(dims)
-t.contiguous()
-t.expand(shape)
-t.clone()
+**Arithmetic** - `+ - * / @` and `**` with tensors or scalars, plus the named
+forms `add(other, alpha=1)`, `sub`, `mul`, `div`, `maximum`, `minimum`, `pow`,
+`sqrt`, `rsqrt`, `exp`, `log`, `abs`, `neg`, `sign`, `reciprocal`,
+`clamp(lo, hi)`.
 
-# Device / dtype
-t.to(device_or_dtype)
-t.cuda(idx=0)
-t.cpu()
-t.float()      # -> float32
-t.half()       # -> float16
+**Matrix** - `matmul` / `@` (2-D, batched, and N-D by folding the leading
+dimensions), `mm`, `bmm`, `dot`, `outer`.
 
-# In-place
-t.fill_(value)
-t.zero_()
-t.copy_(other)
+**Reductions** - `sum`, `mean`, `max`, `min`, `argmax`, `argmin`, `var`, `std`,
+`norm(p=2, dim=-1, keepdim=False)`. `dim=-1` reduces every dimension; pass an
+explicit index for a single axis.
 
-# Autograd
-t.backward()
-t.detach()
-t.grad          # gradient tensor or None
-t.zero_grad()   # zero this tensor's grad
+**Shape** - `reshape`, `view`, `flatten(start, end)`, `squeeze`, `unsqueeze`,
+`transpose(d0, d1)`, `t()`, `permute(dims)`, `expand(shape)`,
+`slice(dim, start, end, step=1)`, `narrow(dim, start, length)`,
+`select(dim, index)`, `index_select(dim, index)`, `contiguous`, `clone`.
 
-# Conversion
-t.numpy()       # must be on CPU
-t.item()        # scalar value as Python float
-```
+**Device / dtype** - `to(device)`, `to(dtype)`, `cuda(idx=0)`, `cpu()`,
+`float()`, `half()`, `int()`, `is_cuda()`, `is_contiguous()`.
 
-### DType
+**In-place** (untracked by autograd; for parameters and buffers) - `fill_`,
+`zero_`, `copy_`, `add_(other, alpha=1)`, `mul_(scalar)`, `normal_(mean, std)`,
+`uniform_(lo, hi)`.
 
-```python
-nt.DType.float32
-nt.DType.float16
-nt.DType.bfloat16
-nt.DType.int32
-nt.DType.int8
-nt.DType.bool_
-```
+**Autograd** - `backward(grad=None, retain_graph=False)`, `detach()`,
+`grad` (readable and assignable, set to `None` to clear), `zero_grad()`.
 
-### Device
+**Host access** - `numpy()`, `item()`, `tolist()`.
 
-```python
-nt.Device.cpu()
-nt.Device.cuda(idx=0)
-d.is_cuda()
-d.is_cpu()
-```
+## Autograd helpers
 
-### Device management
+| Call | Meaning |
+| --- | --- |
+| `nt.no_grad()` | context manager / decorator that disables graph construction |
+| `nt.enable_grad()` | re-enables it inside a `no_grad` block |
+| `nt.is_grad_enabled()` | current state |
+| `nt.grad(output, inputs, grad_output=None, retain_graph=False)` | gradients without touching `.grad` |
 
-```python
-nt.set_device(idx)
-nt.current_device() -> int
-nt.synchronize()
-nt.empty_cache(device=0)
-nt.num_gpus() -> int
-nt.cuda_available() -> bool
-nt.cuda_memory_stats(device=0) -> dict
-    # keys: current_bytes, peak_bytes, total_reserved, num_alloc
+## Layers (`nt.` or `nt.nn.`)
 
-nt.device("cuda")      # -> Device.cuda(0)
-nt.device("cuda:1")    # -> Device.cuda(1)
-nt.device("cpu")       # -> Device.cpu()
+| Layer | Signature |
+| --- | --- |
+| `Linear` | `(in_features, out_features, bias=True)` |
+| `Conv2d` | `(in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True)` |
+| `MaxPool2d` / `AvgPool2d` | `(kernel_size, stride=kernel_size, padding=0)` |
+| `AdaptiveAvgPool2d` | `(output_size=1)` |
+| `LayerNorm` | `(normalized_shape or dim, eps=1e-5, elementwise_affine=True)` |
+| `BatchNorm2d` | `(num_features, eps=1e-5, momentum=0.1, affine=True, track_running_stats=True)` |
+| `RMSNorm` | `(dim, eps=1e-6)` |
+| `Embedding` | `(num_embeddings, embedding_dim, padding_idx=-1, max_norm=0)` |
+| `Flatten` | `(start_dim=1, end_dim=-1)` |
+| `Dropout` | `(p=0.5)` |
+| Activations | `ReLU`, `GELU`, `SiLU`, `ELU(alpha)`, `Sigmoid`, `Tanh`, `LeakyReLU(slope)`, `Softmax(dim)`, `LogSoftmax(dim)` |
+| `Sequential` | `(*modules)`, `.add(module)`, indexable |
 
-nt.manual_seed(seed)
-```
+**Module API** - `parameters()`, `named_parameters()`, `state_dict()`,
+`load_state_dict(state, strict=True)`, `train(mode=True)`, `eval()`,
+`training`, `zero_grad(set_to_none=True)`, `to(device)`, `cuda()`, `cpu()`,
+`num_parameters()`.
 
----
+Subclass `nt.nn.Module` to write a model in Python; assigned layers and
+gradient-requiring tensors are registered automatically.
 
-## nn (`novatorch.nn` / top-level `nt.*`)
+## Losses
 
-### Module (base class)
+| Loss | Target |
+| --- | --- |
+| `MSELoss(reduction="mean")` | float, same shape |
+| `L1Loss(reduction="mean")` | float, same shape |
+| `CrossEntropyLoss(label_smoothing=0, ignore_index=-100, reduction="mean")` | int32 class ids, takes logits |
+| `NLLLoss(ignore_index=-100, reduction="mean")` | int32 class ids, takes log-probabilities |
+| `BCEWithLogitsLoss(reduction="mean")` | float 0/1, takes logits |
 
-```python
-m.forward(x) -> Tensor
-m(x)         -> Tensor           # calls forward
-m.parameters() -> list[Tensor]
-m.zero_grad()
-m.train(mode=True)
-m.eval()
-m.to(device)
-m.cuda(idx=0)
-m.cpu()
-m.num_parameters() -> int
-```
+## Optimizers
 
-### Layers
+| Optimizer | Signature |
+| --- | --- |
+| `SGD` | `(params, lr, momentum=0, weight_decay=0, nesterov=False, dampening=0)` |
+| `Adam` | `(params, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0, amsgrad=False)` |
+| `AdamW` | same, `weight_decay=0.01`, decoupled |
+| `RMSprop` | `(params, lr=1e-2, alpha=0.99, eps=1e-8, weight_decay=0)` |
+
+`params` accepts a module or a list of tensors. Methods: `step()`,
+`zero_grad(set_to_none=True)`, `clip_grad_norm(max_norm)` (returns the pre-clip
+norm), `get_lr()` / `set_lr()` / `.lr`, `num_steps()`.
+
+**Schedulers** (`nt.optim.`) - `StepLR`, `MultiStepLR`, `ExponentialLR`,
+`CosineAnnealingLR`, `LinearWarmupCosineDecay`, `OneCycleLR`,
+`ReduceLROnPlateau`. All expose `step()` and `get_last_lr()`.
+
+## Functional (`nt.functional` / a few at `nt.`)
+
+Activations: `relu`, `sigmoid`, `tanh`, `gelu`, `silu`, `elu`, `leaky_relu`,
+`softmax(x, dim=-1)`, `log_softmax`, `dropout(x, p, training)`.
+
+Layers: `linear(x, weight, bias=None)`,
+`conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)`,
+`max_pool2d`, `avg_pool2d`, `embedding(weight, indices, padding_idx=-1)`,
+`layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5)`,
+`rms_norm(x, weight=None, eps=1e-6)`.
+
+Losses: `mse_loss`, `l1_loss`, `nll_loss`, `cross_entropy`,
+`binary_cross_entropy_with_logits`.
+
+Attention: `scaled_dot_product_attention(q, k, v, causal=False, dropout_p=0,
+training=False)` (differentiable; picks the fused kernel when no gradient is
+needed), `flash_attention(q, k, v, causal=False)` (forward only, `head_dim<=64`).
+
+Misc: `one_hot(indices, num_classes)`, `accuracy(logits, targets)`,
+`clip_grad_norm(params, max_norm)`.
+
+## Transformer
 
 ```python
-nt.Linear(in_features, out_features, bias=True)
-nt.Conv2d(in_channels, out_channels, kernel_size,
-          stride=1, padding=0, dilation=1, groups=1, bias=True)
-nt.Embedding(num_embeddings, embedding_dim, padding_idx=-1, max_norm=0.0)
-```
-
-### Normalization
-
-```python
-nt.LayerNorm(normalized_shape, eps=1e-5, elementwise_affine=True)
-nt.BatchNorm2d(num_features, eps=1e-5, momentum=0.1, affine=True, track_running_stats=True)
-nt.RMSNorm(dim, eps=1e-6)
-```
-
-### Activations
-
-```python
-nt.ReLU(inplace=False)
-nt.GELU()
-nt.SiLU()
-nt.Sigmoid()
-nt.Tanh()
-nt.LeakyReLU(negative_slope=0.01)
-nt.Softmax(dim=-1)
-nt.LogSoftmax(dim=-1)
-nt.Dropout(p=0.5)
-nt.Flatten(start_dim=1, end_dim=-1)
-```
-
-### Pooling
-
-```python
-nt.MaxPool2d(kernel_size, stride=-1, padding=0)
-nt.AvgPool2d(kernel_size, stride=-1, padding=0)
-```
-
-### Container
-
-```python
-nt.Sequential()
-s.add(module) -> self
-s(x) -> Tensor
-len(s)
-```
-
-### Loss
-
-```python
-nt.MSELoss()(pred, target) -> Tensor
-nt.CrossEntropyLoss(label_smoothing=0.0)(logits, targets) -> Tensor
-nt.BCEWithLogitsLoss()(pred, target) -> Tensor
-```
-
-### Functional (`nt.functional`)
-
-```python
-nt.functional.relu(x)
-nt.functional.sigmoid(x)
-nt.functional.tanh(x)
-nt.functional.gelu(x)
-nt.functional.silu(x)
-nt.functional.leaky_relu(x, neg_slope=0.01)
-nt.functional.softmax(x, dim=-1)
-nt.functional.log_softmax(x, dim=-1)
-nt.functional.dropout(x, p=0.5, training=True)
-```
-
-### Python-level composites (`novatorch.nn`)
-
-```python
-from novatorch.nn import ResidualBlock, ConvBnRelu, MLPBlock
-
-ResidualBlock(channels, kernel_size=3)
-ConvBnRelu(in_ch, out_ch, kernel_size, stride=1, padding=0)
-MLPBlock(d_in, d_hidden, d_out, dropout=0.1)
-```
-
----
-
-## Optimizers (`nt.*`)
-
-```python
-nt.SGD(model, lr, momentum=0.0, weight_decay=0.0, nesterov=False)
-nt.Adam(model, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0)
-nt.AdamW(model, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.01)
-
-# All optimizers
-opt.step()
-opt.zero_grad()
-opt.get_lr() -> float
-opt.set_lr(lr)
-```
-
-### LR schedulers (`novatorch.optim`)
-
-```python
-from novatorch.optim import StepLR, CosineAnnealingLR, LinearWarmupCosineDecay, OneCycleLR
-
-StepLR(optimizer, step_size, gamma=0.1)
-CosineAnnealingLR(optimizer, T_max, eta_min=0.0)
-LinearWarmupCosineDecay(optimizer, warmup_steps, total_steps, min_lr=0.0)
-OneCycleLR(optimizer, max_lr, total_steps, pct_start=0.3)
-
-# All schedulers
-sched.step()
-sched.get_lr() -> float
-sched.get_last_lr() -> float
-```
-
----
-
-## Transformer (`nt.*`)
-
-```python
-nt.MultiHeadAttention(embed_dim, num_heads, dropout=0.0, bias=True, use_flash=True)
-mha(x, causal=False) -> Tensor    # x: [B, T, C]
-
-nt.TransformerEncoderLayer(d_model, nhead, d_ff=2048, dropout=0.1, use_flash=True)
-layer(x) -> Tensor
-
-cfg = nt.GPTConfig()
-cfg.vocab_size   = 50257
-cfg.max_seq_len  = 1024
-cfg.d_model      = 768
-cfg.num_heads    = 12
-cfg.num_layers   = 12
-cfg.d_ff         = 3072
-cfg.dropout      = 0.1
-cfg.use_flash_attn = True
-
+cfg = nt.GPTConfig()      # vocab_size, max_seq_len, d_model, num_heads,
+                          # num_layers, d_ff, dropout, use_flash_attn
 model = nt.GPT(cfg)
-model(tokens) -> Tensor                    # [B, S, V]
-model.compute_loss(logits, targets) -> Tensor
-model.num_params() -> int
-model.config -> GPTConfig
 ```
 
----
+- `model(tokens)` -> logits `[B, T, vocab]`
+- `model.compute_loss(tokens, targets)` -> scalar
+- `model.generate(tokens, max_new_tokens, temperature=1.0, top_k=0)`
+- `model.num_params()`
 
-## JIT Compiler
+Also available: `MultiHeadAttention(embed_dim, num_heads, dropout, bias,
+use_flash)` with `forward(x, causal)`, `FeedForward`, `TransformerBlock`,
+`TransformerEncoderLayer`.
+
+## Data
 
 ```python
-jit = nt.JITCompiler.instance()
-out = jit.execute(expr_string, inputs_dict)
-
-# Supported ops in expression DSL:
-# relu, gelu, silu, sigmoid, tanh
-# add(a, b), mul(a, b), sub(a, b), div(a, b)
-# Scalars can be embedded: mul(x, 2.0)
-
-# Convenience wrappers (novatorch.jit)
-from novatorch import jit as nt_jit
-out    = nt_jit.execute("relu(add(x, b))", x=x, b=b)
-kernel = nt_jit.compile("gelu(mul(x, 2.0))")
-out    = kernel(x=x)
+from novatorch.data import DataLoader, TensorDataset, MNISTDataset, CIFAR10Dataset, RandomDataset
+loader = DataLoader(dataset, batch_size=32, shuffle=True, drop_last=False, num_prefetch=2)
 ```
 
----
+Batches come back as GPU tensors; integer arrays stay int32.
+
+## Serialization
+
+`nt.save(model_or_state, path)`, `nt.load(model, path, strict=True)`,
+`nt.save_checkpoint(path, model, optimizer=None, epoch=0, extra=None)`,
+`nt.load_checkpoint(path, model, optimizer=None)` (returns the metadata dict).
+The format is a compressed `.npz`.
+
+## Device and memory
+
+`nt.cuda_available()`, `nt.num_gpus()`, `nt.set_device(i)`,
+`nt.current_device()`, `nt.device("cuda:0")`, `nt.synchronize()`,
+`nt.empty_cache()`, `nt.device_properties(i)`, `nt.cuda_memory_stats(i)`,
+`nt.manual_seed(seed)`.
+
+## JIT
+
+`nt.jit.execute(expr, **tensors)`, `nt.jit.compile(expr)`,
+`nt.jit.clear_cache()`. Ops: `add`, `sub`, `mul`, `div`, `max`, `min`, `relu`,
+`gelu`, `silu`, `sigmoid`, `tanh`, `exp`, `log`, `sqrt`, `abs`, `neg`.
 
 ## Profiler
 
-```python
-prof = nt.Profiler.instance()
-prof.enable()
-prof.disable()
-prof.reset()
-prof.record_step(loss, lr, throughput=0.0)
-prof.step_records() -> list[dict]   # loss, lr, throughput, timestamp
-prof.to_json() -> str
-prof.print_report()
-prof.sample_gpu(device_id=0) -> GPUMetrics
+`nt.profiler.profile()`, `report()`, `to_dict()`, `record_step(loss, lr,
+throughput)`, `step_records()`, `gpu_stats()`, `timer(label)`, `reset()`.
 
-# Context manager (novatorch.profiler_module)
-from novatorch import profiler_module as ntprof
-with ntprof.profile():
-    ...
-ntprof.report()
-data = ntprof.to_dict()
-```
+## Limitations
 
----
-
-## Data (`novatorch.data`)
-
-```python
-from novatorch.data import DataLoader, Dataset, TensorDataset
-from novatorch.data import MNISTDataset, CIFAR10Dataset, RandomDataset
-
-MNISTDataset(root="./data/mnist", train=True, download=True, normalize=True)
-CIFAR10Dataset(root="./data/cifar10", train=True, download=True, normalize=True)
-RandomDataset(num_samples=1000, input_shape=(3,32,32), num_classes=10, seed=42)
-TensorDataset(*arrays)
-
-DataLoader(dataset, batch_size=32, shuffle=True, drop_last=False,
-           num_prefetch=2, device_str="cuda")
-# Yields batches as nt.Tensor (on CUDA if device_str starts with "cuda")
-```
+- Compute is CUDA float32 (int32 for indices). CPU tensors are for I/O.
+- First-order gradients only: no double backward.
+- No mixed-precision autocast, no in-place autograd ops, no sparse tensors.
+- Multi-GPU (`distributed/`) requires NCCL and is not exercised on Windows.

@@ -1,208 +1,126 @@
-﻿"""
-Train a tiny GPT language model using novatorch.
-
-Trains on a simple synthetic character-level dataset.
-Demonstrates: transformer, flash attention, AdamW, cosine LR schedule.
-
-Usage:
-    python examples/gpt_lm.py
 """
-import sys, time, math
-sys.path.insert(0, ".")
+Train a small character-level GPT.
+
+    python examples/gpt_lm.py --steps 500
+
+By default it trains on a built-in snippet of text; pass --text to point at any
+UTF-8 file. After training it samples a continuation from the model.
+"""
+import argparse
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
-import novatorch as tc
-from novatorch import GPT, GPTConfig
-from novatorch.optim.schedulers import LinearWarmupCosineDecay
+import novatorch as nt
+
+SAMPLE_TEXT = (
+    "the quick brown fox jumps over the lazy dog. "
+    "pack my box with five dozen liquor jugs. "
+    "how vexingly quick daft zebras jump! "
+    "the five boxing wizards jump quickly. "
+) * 40
 
 
-def make_batch(text_ids: np.ndarray, block_size: int, batch_size: int,
-               device_str: str = "cuda"):
-    """Sample random contiguous blocks from text corpus."""
-    n     = len(text_ids) - block_size
-    idxs  = np.random.randint(0, n, size=batch_size)
-    x_np  = np.stack([text_ids[i:i + block_size]     for i in idxs]).astype(np.float32)
-    y_np  = np.stack([text_ids[i+1:i + block_size+1] for i in idxs]).astype(np.float32)
+class CharDataset:
+    """Maps text to integer ids and yields (input, target) windows."""
 
-    if device_str == "cuda" and tc.cuda_available():
-        x = tc.Tensor.from_numpy(x_np, cuda=True)
-        y = tc.Tensor.from_numpy(y_np, cuda=True)
-    else:
-        x = tc.Tensor.from_numpy(x_np, cuda=False)
-        y = tc.Tensor.from_numpy(y_np, cuda=False)
-    return x, y
+    def __init__(self, text, block_size):
+        self.chars = sorted(set(text))
+        self.stoi = {c: i for i, c in enumerate(self.chars)}
+        self.itos = {i: c for c, i in self.stoi.items()}
+        self.data = np.array([self.stoi[c] for c in text], dtype=np.int32)
+        self.block_size = block_size
+
+    @property
+    def vocab_size(self):
+        return len(self.chars)
+
+    def batch(self, batch_size, rng):
+        starts = rng.randint(0, len(self.data) - self.block_size - 1, batch_size)
+        x = np.stack([self.data[s:s + self.block_size] for s in starts])
+        y = np.stack([self.data[s + 1:s + 1 + self.block_size] for s in starts])
+        return nt.tensor(x), nt.tensor(y)
+
+    def decode(self, ids):
+        return "".join(self.itos[int(i)] for i in ids)
+
+    def encode(self, text):
+        return np.array([self.stoi[c] for c in text if c in self.stoi], dtype=np.int32)
 
 
 def main():
-    print("=" * 60)
-    print("novatorch - Tiny GPT Language Model Training")
-    print("=" * 60)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--text", default=None, help="path to a UTF-8 training file")
+    parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--block-size", type=int, default=64)
+    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--layers", type=int, default=4)
+    parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument("--save", default="gpt_char.npz")
+    args = parser.parse_args()
 
-    device_str = "cuda" if tc.cuda_available() else "cpu"
-    print(f"Device: {device_str}")
+    if not nt.cuda_available():
+        print("This example needs a CUDA GPU.")
+        return 1
 
-    # ----------------------------------------------------------------
-    # Synthetic character-level corpus
-    # ----------------------------------------------------------------
-    # Shakespeare-like text (truncated)
-    corpus = (
-        "To be or not to be that is the question "
-        "Whether tis nobler in the mind to suffer "
-        "The slings and arrows of outrageous fortune "
-        "Or to take arms against a sea of troubles "
-        "And by opposing end them To die to sleep "
-        "No more and by a sleep to say we end "
-        "The heartache and the thousand natural shocks "
-        "That flesh is heir to tis a consummation "
-        "Devoutly to be wished To die to sleep "
-        "To sleep perchance to dream ay there is the rub "
-    ) * 200  # Repeat to get decent corpus size
+    text = SAMPLE_TEXT
+    if args.text:
+        with open(args.text, encoding="utf-8") as handle:
+            text = handle.read()
 
-    # Character tokenization
-    chars    = sorted(list(set(corpus)))
-    vocab    = {c: i for i, c in enumerate(chars)}
-    inv_vocab= {i: c for c, i in vocab.items()}
-    vocab_size = len(chars)
-    text_ids   = np.array([vocab[c] for c in corpus], dtype=np.int32)
+    dataset = CharDataset(text, args.block_size)
+    print(f"corpus: {len(text):,} characters, vocabulary: {dataset.vocab_size}")
 
-    print(f"Corpus: {len(corpus)} chars | Vocab: {vocab_size}")
+    cfg = nt.GPTConfig()
+    cfg.vocab_size = dataset.vocab_size
+    cfg.max_seq_len = args.block_size
+    cfg.d_model = args.d_model
+    cfg.num_heads = args.heads
+    cfg.num_layers = args.layers
+    cfg.d_ff = 4 * args.d_model
+    cfg.dropout = 0.1
 
-    # ----------------------------------------------------------------
-    # Model config (nano-GPT: ~10M params)
-    # ----------------------------------------------------------------
-    cfg = GPTConfig()
-    cfg.vocab_size  = vocab_size
-    cfg.max_seq_len = 128
-    cfg.d_model     = 256
-    cfg.num_heads   = 8
-    cfg.num_layers  = 6
-    cfg.d_ff        = 1024
-    cfg.dropout     = 0.1
-    cfg.use_flash_attn = True  # Use FlashAttention kernel
+    model = nt.GPT(cfg)
+    print(f"model parameters: {model.num_params():,}")
 
-    model = GPT(cfg)
-    if device_str == "cuda":
-        model.cuda()
+    optimizer = nt.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    scheduler = nt.optim.LinearWarmupCosineDecay(
+        optimizer, warmup_steps=max(args.steps // 20, 1), total_steps=args.steps)
 
-    n_params = model.num_params()
-    print(f"Model parameters: {n_params:,}")
+    rng = np.random.RandomState(0)
+    start = time.time()
+    for step in range(args.steps):
+        x, y = dataset.batch(args.batch_size, rng)
+        loss = model.compute_loss(x, y)
 
-    # ----------------------------------------------------------------
-    # Training config
-    # ----------------------------------------------------------------
-    block_size   = 64
-    batch_size   = 16
-    max_iters    = 500
-    eval_every   = 50
-    lr           = 3e-4
-    weight_decay = 0.1
-    warmup_iters = 50
-
-    optimizer = tc.AdamW(model, lr=lr, weight_decay=weight_decay)
-    scheduler = LinearWarmupCosineDecay(optimizer, warmup_iters, max_iters, min_lr=lr * 0.1)
-
-    # ----------------------------------------------------------------
-    # Training loop
-    # ----------------------------------------------------------------
-    print(f"\nTraining: {max_iters} iters | block_size={block_size} | batch={batch_size}")
-    print()
-
-    tc.Profiler.instance().enable()
-    t0       = time.time()
-    losses   = []
-
-    for iteration in range(max_iters):
-        model.train()
-
-        x, y = make_batch(text_ids, block_size, batch_size, device_str)
         optimizer.zero_grad()
-
-        # Forward
-        logits = model(x)                          # [B, S, V]
-        loss   = model.compute_loss(logits, y)
-
-        # Backward
         loss.backward()
+        optimizer.clip_grad_norm(1.0)
         optimizer.step()
         scheduler.step()
 
-        loss_val = loss.item()
-        losses.append(loss_val)
+        if step % 50 == 0 or step == args.steps - 1:
+            nt.synchronize()
+            tokens = (step + 1) * args.batch_size * args.block_size
+            print(f"step {step:5d}  loss {loss.item():.4f}  "
+                  f"lr {optimizer.get_lr():.2e}  "
+                  f"{tokens / (time.time() - start):,.0f} tok/s")
 
-        # Logging
-        if iteration % 10 == 0:
-            dt = time.time() - t0
-            tokens_per_sec = (iteration + 1) * batch_size * block_size / max(dt, 1e-6)
-            perplexity     = math.exp(min(loss_val, 100))
-            print(f"iter {iteration:4d}/{max_iters} | "
-                  f"loss {loss_val:.4f} | "
-                  f"ppl {perplexity:.2f} | "
-                  f"lr {scheduler.get_last_lr():.2e} | "
-                  f"{tokens_per_sec:.0f} tok/s")
+    nt.save(model, args.save)
+    print(f"saved weights to {args.save}")
 
-            tc.Profiler.instance().record_step(loss_val, optimizer.get_lr(), tokens_per_sec)
-
-        # Evaluation: generate text
-        if (iteration + 1) % eval_every == 0:
-            model.eval()
-            sample = generate(model, vocab, inv_vocab, device_str,
-                               prompt="To be or", max_tokens=50)
-            print(f"\n[Sample @ iter {iteration+1}]: {sample}\n")
-
-    total_time = time.time() - t0
-    print(f"\nTraining done: {total_time:.1f}s total")
-    print(f"Final loss: {losses[-1]:.4f} | Perplexity: {math.exp(min(losses[-1], 100)):.2f}")
-
-    # Final profiler report
-    tc.Profiler.instance().print_report()
-
-    # Generate final sample
-    model.eval()
-    print("\n--- Generated Text ---")
-    print(generate(model, vocab, inv_vocab, device_str, "Whether tis", max_tokens=100))
-    print()
-
-
-def generate(model, vocab, inv_vocab, device_str, prompt, max_tokens=100,
-             temperature=0.8, top_k=20):
-    """Greedy / temperature sampling from GPT model."""
-    ids = [vocab.get(c, 0) for c in prompt]
-    block_size = model.config().max_seq_len
-
-    for _ in range(max_tokens):
-        # Use last block_size tokens as context
-        ctx = ids[-block_size:]
-        x   = np.array([ctx], dtype=np.float32)
-        if device_str == "cuda":
-            x_t = tc.Tensor.from_numpy(x, cuda=True)
-        else:
-            x_t = tc.Tensor.from_numpy(x, cuda=False)
-
-        logits = model(x_t)  # [1, S, V]
-
-        # Get last token logits
-        if device_str == "cuda":
-            logits_np = logits.cpu().numpy()
-        else:
-            logits_np = logits.numpy()
-
-        last_logits = logits_np[0, -1, :] / temperature  # [V]
-
-        # Top-k sampling
-        if top_k > 0:
-            top_idx = np.argsort(last_logits)[-top_k:]
-            probs = np.exp(last_logits[top_idx] - last_logits[top_idx].max())
-            probs /= probs.sum()
-            next_id = np.random.choice(top_idx, p=probs)
-        else:
-            probs = np.exp(last_logits - last_logits.max())
-            probs /= probs.sum()
-            next_id = np.random.choice(len(probs), p=probs)
-
-        ids.append(int(next_id))
-
-    return "".join(inv_vocab.get(i, "?") for i in ids)
+    prompt = "the quick"
+    context = nt.tensor(dataset.encode(prompt).reshape(1, -1))
+    generated = model.generate(context, 120, temperature=0.8, top_k=10)
+    print("\nsample:")
+    print(dataset.decode(generated.numpy().ravel()))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

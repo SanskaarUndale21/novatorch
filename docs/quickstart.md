@@ -3,239 +3,171 @@
 ## Install
 
 ```bash
-git clone https://github.com/yourusername/novatorch.git
-cd novatorch
 pip install -e .
+python -c "import novatorch as nt; print(nt.__version__, nt.device_properties(0)['name'])"
 ```
 
-Requires: CUDA >= 11.8, Python >= 3.9, CMake >= 3.20.
-
-## Verify
-
-```python
-import novatorch as nt
-
-print(nt.__version__)          # 0.1.0
-print(nt.cuda_available())     # True
-print(nt.num_gpus())           # 1 (or more)
-```
-
----
+See [building.md](building.md) if the build fails.
 
 ## Tensors
 
 ```python
+import numpy as np
 import novatorch as nt
 
-x = nt.Tensor.randn([32, 512])      # random normal on GPU
-z = nt.Tensor.zeros([32, 512])
-o = nt.Tensor.ones([32, 512])
+a = nt.zeros(2, 3)                      # on the GPU by default
+b = nt.randn(2, 3)
+c = nt.tensor(np.arange(6, dtype=np.float32).reshape(2, 3))
 
-import numpy as np
-a = nt.Tensor.from_numpy(np.random.randn(4, 4).astype(np.float32))
+c + b, c * 2.0, c @ b.t()               # arithmetic, broadcasting, matmul
+c.sum(), c.mean(1), c.max(1)            # dim=-1 (the default) reduces everything
+c.transpose(0, 1), c.reshape([3, 2]), c.slice(1, 0, 2)
 
-# Arithmetic
-y = x + z
-y = x * 2.0
-y = x - z
-y = x / 2.0
-
-# Matrix multiply
-w = nt.Tensor.randn([512, 256])
-y = x.matmul(w)     # [32, 256]
-y = x @ w           # same
-
-# Reductions
-s = x.sum()
-m = x.mean(dim=1, keepdim=True)
-mx = x.max(dim=-1)
-
-# Shape ops
-y = x.reshape([16, -1])
-y = x.transpose(0, 1)
-y = x.unsqueeze(0)
-y = x.flatten(1)
-
-# Device transfer
-x_cpu = x.cpu()
-np_arr = x.cpu().numpy()
-x_gpu = nt.Tensor.from_numpy(np_arr, cuda=True)
+c.numpy()                               # back to numpy
+c.item()                                # single element to a Python float
 ```
 
----
+Views (`transpose`, `permute`, `slice`, `expand`, `reshape`) share storage and
+cost nothing. Ops materialize them automatically when a kernel needs a dense
+buffer.
 
 ## Autograd
 
 ```python
-x = nt.Tensor.randn([4, 8])
-x.requires_grad = True
+x = nt.tensor(np.array([1.0, 2.0, 3.0], dtype=np.float32), requires_grad=True)
+y = (x * x).sum()
+y.backward()
+print(x.grad.numpy())                   # [2. 4. 6.]
 
-w = nt.Tensor.randn([8, 4])
-w.requires_grad = True
+x.grad = None                           # gradients accumulate until cleared
 
-y = x.matmul(w)
-loss = y.mean()
-loss.backward()
+with nt.no_grad():                      # no graph is built
+    z = (x * x).sum()
 
-print(x.grad)   # [4, 8]
-print(w.grad)   # [8, 4]
+g = nt.grad((x * x).sum(), x)           # gradients without touching .grad
 ```
 
----
+`backward()` on a non-scalar tensor needs an explicit gradient:
+`out.backward(nt.ones(*out.shape))`.
 
-## Neural Network
+## A model
+
+Stack existing layers:
 
 ```python
-import novatorch as nt
-
-# Build a CNN for MNIST
-model = nt.Sequential()
-model.add(nt.Conv2d(1, 32, 3, padding=1))
-model.add(nt.BatchNorm2d(32))
-model.add(nt.ReLU())
-model.add(nt.MaxPool2d(2))
-model.add(nt.Flatten())
-model.add(nt.Linear(32 * 14 * 14, 10))
-
-model.cuda()
-model.train()
-
-x = nt.Tensor.randn([8, 1, 28, 28])
-logits = model(x)           # [8, 10]
-
-targets = nt.Tensor.zeros([8, 1])
-criterion = nt.CrossEntropyLoss()
-loss = criterion(logits, targets)
-loss.backward()
-
-optimizer = nt.AdamW(model, lr=1e-3, weight_decay=0.01)
-optimizer.step()
-optimizer.zero_grad()
-
-print(f"Loss: {loss.item():.4f}")
-print(f"Parameters: {model.num_parameters():,}")
+model = nt.nn.Sequential(
+    nt.Linear(784, 256), nt.ReLU(), nt.Dropout(0.1),
+    nt.Linear(256, 10),
+)
 ```
 
----
-
-## GPT / Transformer
+or write one in Python:
 
 ```python
-import novatorch as nt
+class Net(nt.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nt.Linear(784, 256)
+        self.fc2 = nt.Linear(256, 10)
 
-cfg = nt.GPTConfig()
-cfg.vocab_size  = 50257
-cfg.max_seq_len = 1024
-cfg.d_model     = 768
-cfg.num_heads   = 12
-cfg.num_layers  = 12
-cfg.d_ff        = 3072
-cfg.use_flash_attn = True   # FlashAttention-2
+    def forward(self, x):
+        return self.fc2(nt.relu(self.fc1(x)))
 
-model = nt.GPT(cfg)
-model.cuda()
-
-print(f"Parameters: {model.num_params():,}")
-
-tokens  = nt.Tensor.from_numpy(token_ids)    # [B, S]
-targets = nt.Tensor.from_numpy(target_ids)
-logits  = model(tokens)                       # [B, S, V]
-loss    = model.compute_loss(logits, targets)
-loss.backward()
+model = Net()
+print(model.num_parameters())
 ```
-
----
 
 ## Training loop
 
 ```python
-import novatorch as nt
-from novatorch.data import MNISTDataset, DataLoader
-from novatorch.optim import LinearWarmupCosineDecay
+from novatorch.data import DataLoader, MNISTDataset
 
-train_ds = MNISTDataset(root="./data", train=True, download=True)
-loader   = DataLoader(train_ds, batch_size=64, shuffle=True,
-                      device_str="cuda", num_prefetch=2)
+train = MNISTDataset("./data/mnist", train=True)
+loader = DataLoader(train, batch_size=128, shuffle=True)
 
-model     = build_model()
-optimizer = nt.AdamW(model, lr=3e-4, weight_decay=0.01)
-scheduler = LinearWarmupCosineDecay(optimizer, warmup_steps=100, total_steps=5000)
-criterion = nt.CrossEntropyLoss()
+model = Net()
+opt = nt.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
+sched = nt.optim.CosineAnnealingLR(opt, T_max=len(loader) * 3)
+loss_fn = nt.CrossEntropyLoss()
 
-model.cuda()
+for epoch in range(3):
+    for images, labels in loader:
+        logits = model(images.flatten(1))
+        loss = loss_fn(logits, labels)
+
+        opt.zero_grad()
+        loss.backward()
+        opt.clip_grad_norm(1.0)
+        opt.step()
+        sched.step()
+
+    print(epoch, loss.item())
+```
+
+Evaluation:
+
+```python
+model.eval()
+with nt.no_grad():
+    acc = nt.accuracy(model(x.flatten(1)), y)
 model.train()
-
-for epoch in range(5):
-    for images, labels in loader:
-        optimizer.zero_grad()
-        logits = model(images)
-        loss   = criterion(logits, labels)
-        loss.backward()
-        optimizer.step()
-        scheduler.step()
-    print(f"Epoch {epoch+1} | Loss: {loss.item():.4f} | LR: {scheduler.get_last_lr():.2e}")
 ```
 
----
-
-## JIT Kernel Compiler
+## Saving
 
 ```python
-jit = nt.JITCompiler.instance()
+nt.save(model, "model.npz")
+nt.load(model, "model.npz")
 
-x = nt.Tensor.randn([1024 * 1024])
-b = nt.Tensor.ones([1024 * 1024]) * 0.5
-
-# Fuse operations into a single kernel at runtime
-out = jit.execute("relu(add(x, b))", {"x": x, "b": b})
-out = jit.execute("gelu(mul(x, 2.0))", {"x": x})
-# Compiled kernels are cached - repeat calls are free
+nt.save_checkpoint("ckpt.npz", model, opt, epoch=3)
+meta = nt.load_checkpoint("ckpt.npz", model, opt)
 ```
 
-Or use the convenience wrapper:
+The format is a compressed `.npz`, readable with plain numpy.
+
+## Transformers
 
 ```python
-from novatorch import jit as nt_jit
+cfg = nt.GPTConfig()
+cfg.vocab_size, cfg.max_seq_len = 65, 128
+cfg.d_model, cfg.num_heads, cfg.num_layers, cfg.d_ff = 256, 8, 6, 1024
 
-fused = nt_jit.compile("relu(add(x, b))")
-out   = fused(x=x, b=b)
+model = nt.GPT(cfg)
+loss = model.compute_loss(tokens, targets)     # int32 [B, T]
+loss.backward()
+
+out = model.generate(prompt, 100, temperature=0.8, top_k=10)
 ```
 
----
-
-## Profiler
+## Kernel fusion
 
 ```python
-import novatorch as nt
-from novatorch import profiler_module as ntprof
-
-with ntprof.profile():
-    for images, labels in loader:
-        logits = model(images)
-        loss   = criterion(logits, labels)
-        loss.backward()
-        optimizer.step()
-        nt.Profiler.instance().record_step(loss.item(), optimizer.get_lr())
-
-ntprof.report()
+out = nt.jit.execute("relu(add(mul(x, w), b))", x=x, w=w, b=b)   # one kernel
 ```
 
----
+## Profiling
 
-## Dashboard
+```python
+with nt.profiler.profile():
+    loss = model(x).sum()
+    loss.backward()
+nt.profiler.report()
 
-```bash
-pip install fastapi uvicorn websockets pynvml
-python dashboard/server.py
+print(nt.cuda_memory_stats(0))
 ```
 
-Open **http://localhost:8000** to see live GPU metrics, training loss, throughput, and kernel timings.
+## Gotchas
 
----
+- Labels for `CrossEntropyLoss` must be **int32**; `nt.tensor` converts integer
+  numpy arrays for you.
+- Pass **logits** to `CrossEntropyLoss`, not softmax output.
+- Build the optimizer **after** moving the model to its final device.
+- `dim=-1` on a reduction means "all dimensions"; pass an explicit index to
+  reduce a single axis.
+- Ops run on CUDA float32. CPU tensors are for I/O only.
 
-## Next steps
+## Next
 
-- [Architecture overview](architecture.md)
-- [API reference](api_reference.md)
-- [Building from source](building.md)
-- [Contributing](../CONTRIBUTING.md)
+- [api_reference.md](api_reference.md) - the full API
+- [architecture.md](architecture.md) - how the engine works
+- `examples/` - MNIST, GPT, benchmarks, JIT

@@ -1,203 +1,118 @@
 # Architecture
 
-NovaTorch is organized in layers that mirror the structure of production ML frameworks like PyTorch.
-
----
-
 ## Layers
 
 ```
-Python API  (novatorch/)
-    |
-pybind11    (bindings/python_bindings.cpp)
-    |
-C++ / CUDA  (core/, nn/, transformer/, autograd/, compiler/, profiler/)
-    |
-CUDA Runtime / Driver API
+Python          novatorch/            package, schedulers, data, save/load
+                                      |
+Bindings        bindings/             pybind11 -> _novatorch_C
+                                      |
+Models          transformer/          attention, GPT
+Layers          nn/                   Module, layers, losses, optimizers
+                                      |
+Ops             core/ops.h            differentiable functional API
+Autograd        autograd/             nodes + reverse-mode engine
+Tensor          core/tensor.h         shapes, strides, storage, views
+                                      |
+Kernels         cuda/kernels/         GEMM, elementwise, reductions, conv,
+                                      attention, optimizers
+Runtime         cuda/                 caching allocator, streams, events
 ```
 
----
+Each layer only depends on the one below it. A layer such as `nn::Linear` is a
+few lines: it owns parameters and calls `ops::linear`, which launches the kernel
+and attaches the backward node.
 
-## Memory allocator (`cuda/memory_pool.h`)
+## Tensor
 
-Mirrors PyTorch's `c10::CachingAllocator`.
+`Tensor` is a handle around a `shared_ptr<TensorImpl>`:
 
-- Every `cudaMalloc` is routed through `CachingAllocator::instance(device_id)`
-- Freed blocks are placed in a free list keyed by size (in bytes)
-- New allocations first do best-fit search in the free list before calling `cudaMalloc`
-- `empty_cache()` releases all free blocks back to the OS
+```
+Tensor  ->  TensorImpl { shape, strides, dtype, device, offset,
+                         requires_grad, grad, grad_fn, output_nr }
+                 ->  Storage { void* data, nbytes, device }
+```
 
-This eliminates most allocator overhead during training, where the same shapes repeat every step.
+Copying a `Tensor` copies a pointer. Views share the same `Storage` with
+different shape/stride/offset, so `transpose`, `permute`, `slice`, `expand`,
+`squeeze`, `unsqueeze` and contiguous `reshape` allocate nothing.
 
----
+Kernels that need dense memory call `detail::materialize()`, which runs a
+strided gather. Elementwise binary ops skip even that: they read the operand
+strides directly, with stride 0 for broadcast dimensions, so
+`a + b.transpose(0,1)` is a single kernel with no temporary.
 
-## Tensor (`core/tensor.h`, `core/tensor.cu`)
+## Autograd
 
-`Tensor` is a **value type** backed by a `shared_ptr<TensorImpl>`. Copies are shallow (shared storage). Use `.clone()` for a deep copy.
-
-`TensorImpl` holds:
-- `void* data_ptr` - raw GPU/CPU memory
-- `Shape shape`
-- `DType dtype`
-- `Device device`
-- `std::vector<int64_t> strides` - for non-contiguous views
-- `shared_ptr<Tensor> grad` - gradient accumulator
-- `shared_ptr<AutogradNode> grad_fn` - backward function
-
-All elementwise ops dispatch to typed kernels via a `dispatch_dtype` helper that switches on `DType`.
-
----
-
-## Autograd engine (`autograd/`)
-
-Dynamic define-by-run graph, same model as PyTorch's `torch.autograd`.
-
-### Forward pass
-
-Every op that involves a `requires_grad=true` tensor:
+The graph is built during the forward pass. Each differentiable op does:
 
 ```cpp
-Tensor Tensor::add(const Tensor& other) const {
-    auto out = /* compute forward */;
-    if (requires_grad() || other.requires_grad()) {
-        auto node = std::make_shared<AddBackward>();
-        node->saved_a_requires_grad = requires_grad();
-        node->saved_b_requires_grad = other.requires_grad();
-        out.set_grad_fn(node);
-        out.set_requires_grad(true);
-        out.set_seq_nr(next_seq_nr());   // monotonically increasing
-    }
-    return out;
+Tensor out = forward_kernel(a, b);
+if (any_requires_grad({a, b})) {
+    auto node = std::make_shared<MulBackward>(a, b);   // saves what it needs
+    attach_grad_fn(out, node, {a, b});                 // edges to a and b
 }
 ```
 
-### Backward pass
+An edge points at the producing node, or at the input's `AccumulateGrad` node
+when it is a leaf. `backward()` then:
 
-`Engine::backward(root_tensor)`:
+1. seeds the root gradient,
+2. counts in-edges per node and keeps the reachable graph alive,
+3. runs nodes in descending `sequence_nr` order (a valid reverse topological
+   order), summing gradients that arrive at the same slot,
+4. calls `AccumulateGrad` for leaves, which adds into `tensor.grad`,
+5. releases saved tensors unless `retain_graph` is set.
 
-1. Walk the graph from `root_tensor` via `grad_fn` edges
-2. Topological sort by `seq_nr` (higher = computed later = processed first in reverse)
-3. Initialize root gradient to ones (or the passed-in grad)
-4. For each node in reverse order: call `node->apply(incoming_grad)`, route results to input nodes
-5. `AccumulateGrad` nodes write into `tensor.impl()->grad`
+Broadcasting is handled in backward by `reduce_to()`, which sums a gradient back
+to the operand's original shape.
 
-Reference counting via `shared_ptr` handles DAGs (tensors used in multiple ops) correctly.
+The pass runs under `NoGradGuard`, so backward is not itself recorded: this
+engine does first-order gradients only.
 
----
+## Memory
 
-## CUDA kernels (`cuda/kernels/`)
+The caching allocator holds freed blocks in a size-keyed free list, so a steady
+training loop performs zero `cudaMalloc` calls after the first iteration.
+`nt.cuda_memory_stats()` exposes live bytes, peak bytes, reserved bytes and the
+allocation count; `nt.empty_cache()` returns cached blocks to the driver.
 
-### Elementwise (`elementwise.cuh`)
+## Kernel strategy
 
-Grid-stride loops with functor dispatch. All ops (add, mul, relu, gelu, etc.) share the same `elementwise_binary_kernel` and `elementwise_unary_kernel` templates; the functor is the only difference. This makes adding new activations trivial.
+| Op | Implementation |
+| --- | --- |
+| GEMM | 128x128 block tile, 8x8 register tile, 256 threads; transpose flags avoid materializing transposed operands |
+| Batched GEMM | 16x16 tile with per-operand batch strides (stride 0 broadcasts an operand) |
+| Elementwise | grid-stride loops, one functor per op, fused activation gradients |
+| Broadcasting | one kernel with per-input stride arrays passed by value |
+| Reductions | warp shuffles + block reduction; two-stage for full reductions (deterministic) |
+| Softmax | one block per row, max-subtracted, shared with log-softmax |
+| Conv2d | im2col + batched GEMM; col2im for the backward pass |
+| Attention | fused FlashAttention for inference, composed matmul/softmax for training |
+| Optimizers | one fused kernel per parameter tensor |
 
-```cuda
-template<typename T, typename Op>
-__global__ void elementwise_unary_kernel(T* out, const T* in, int64_t n, Op op) {
-    int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t stride = gridDim.x * blockDim.x;
-    for (; idx < n; idx += stride)
-        out[idx] = op(in[idx]);
-}
-```
+## Precision
 
-### Matrix multiply (`matmul.cuh`)
+Compute is float32. Int32 is used for indices and class labels; fp16 and bf16
+are supported as storage with conversion kernels, and there is a WMMA Tensor
+Core GEMM for fp16 inputs. Mixed-precision training (loss scaling, autocast) is
+not implemented.
 
-Two paths:
+## Threading
 
-1. **FP32 SGEMM** (`sgemm_optimized`): Tiled shared-memory GEMM with 16x16 tiles, handles arbitrary M/N/K
-2. **FP16 HGEMM with Tensor Cores** (`hgemm_tensor_core`): Uses `nvcuda::wmma` 16x16x16 fragments for 4-8x throughput on Volta+
+`GradMode` is thread-local. The allocator is mutex-protected. Kernels are issued
+on the default stream; the `Stream` and `Event` wrappers in `cuda/streams.h`
+exist for the profiler and for user code that wants overlap.
 
-Dispatch is automatic based on `DType`.
+## Extending
 
-### FlashAttention-2 (`flash_attention.cuh`)
+Adding an op end to end:
 
-Implements the FA-2 algorithm:
+1. kernel in `cuda/kernels/*.cuh`
+2. forward launcher in `core/ops.cu` or `core/functional.cu`
+3. backward node in `autograd/functions.h`
+4. attach it with `attach_grad_fn` when any input requires grad
+5. expose it in `bindings/python_bindings.cpp`
+6. add a gradient check to `tests/test_framework.py`
 
-- Splits Q into row tiles, K/V into column tiles that fit in shared memory (SRAM)
-- Computes attention block-by-block with **online softmax** (running max + denominator)
-- Accumulates weighted values in registers
-- Never materializes the full N x N attention matrix -> O(N) memory vs O(N^2)
-- Supports causal masking via triangular mask applied per tile
-
-Both FP32 and FP16 paths are implemented.
-
-### Reductions (`reduction.cuh`)
-
-Two-pass warp-reduction pattern:
-1. Each warp reduces its 32 elements using `__shfl_down_sync`
-2. Warp results written to shared memory
-3. First warp reduces the partial results
-
-Used for: `sum`, `max`, `softmax`, `layernorm`, `batchnorm`, `rmsnorm`.
-
----
-
-## JIT compiler (`compiler/jit.h`)
-
-Enables fusing arbitrary expression trees into single CUDA kernels at runtime.
-
-Pipeline:
-
-```
-"relu(add(x, b))"
-    |
-    v
-Tokenize + Parse -> AST
-    |
-    v
-Code generation -> inline CUDA device function
-    |
-    v
-NVRTC compile -> PTX
-    |
-    v
-cuModuleLoadData + cuModuleGetFunction
-    |
-    v
-cuLaunchKernel (vectorized, grid-stride)
-```
-
-Compiled kernels are cached by expression string in a `std::unordered_map`. The second call with the same expression is essentially free.
-
----
-
-## Neural network modules (`nn/`)
-
-`Module` base class:
-
-- `parameters()` - returns all leaf tensors (weights/biases) recursively
-- `zero_grad()` - zeros all parameter gradients
-- `train(mode)` / `eval()` - set training mode flag
-- `to(device)` / `cuda()` / `cpu()` - move all parameters
-
-All layers own their parameters as `Tensor` members. `Sequential` holds a `vector<shared_ptr<Module>>`.
-
----
-
-## Python bindings (`bindings/python_bindings.cpp`)
-
-Single pybind11 module `_novatorch_C` that exposes the full C++ API to Python. Key patterns:
-
-- Classes use `shared_ptr` holders so Python and C++ share ownership
-- Lambda wrappers handle overloaded methods that pybind11 can't resolve automatically
-- `py::array_t<float>` ↔ `Tensor` conversion via `numpy_to_tensor` / `tensor_to_numpy` helpers
-- Optimizer constructors take a `Module&` and extract parameters internally
-
----
-
-## Multi-GPU (`distributed/nccl_comm.h`)
-
-`NCCLProcessGroup` wraps NCCL communicators for collective ops (AllReduce, Broadcast, AllGather).
-
-`DataParallel` wraps a `Module`, replicates it across GPUs, splits batches, runs forward on each GPU, all-reduces gradients, and averages them.
-
----
-
-## Dashboard (`dashboard/server.py`)
-
-FastAPI server with:
-- `/api/metrics` - snapshot of GPU stats + training history (REST)
-- `/ws` - WebSocket that pushes live metrics every second
-- Inline HTML+JS frontend with Chart.js (no build step required)
-- Falls back to simulated data if NovaTorch/NVML are not available
+Adding a layer is usually just steps 2, 5 and 6 plus a small `nn/` header.

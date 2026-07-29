@@ -1,52 +1,78 @@
-﻿"""
-Demonstrate JIT CUDA kernel compilation.
-
-Usage:
-    python examples/jit_demo.py
 """
-import sys
-sys.path.insert(0, ".")
+JIT-compiled fused elementwise kernels.
 
-import novatorch as tc
+    python examples/jit_demo.py
+
+An expression string is parsed, lowered to CUDA C, compiled with NVRTC and
+cached. Fusing a chain of elementwise ops into one kernel removes the
+intermediate round trips to global memory.
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import numpy as np
+import novatorch as nt
+
+
+def timed(fn, iters=100, warmup=20):
+    for _ in range(warmup):
+        fn()
+    nt.synchronize()
+    start = time.perf_counter()
+    for _ in range(iters):
+        fn()
+    nt.synchronize()
+    return (time.perf_counter() - start) / iters
 
 
 def main():
-    print("=" * 60)
-    print("novatorch JIT Kernel Compiler Demo")
-    print("=" * 60)
+    if not nt.cuda_available():
+        print("This example needs a CUDA GPU.")
+        return 1
 
-    if not tc.cuda_available():
-        print("CUDA not available - JIT demo requires GPU")
-        return
+    n = 1 << 24
+    x = nt.randn(n)
+    y = nt.randn(n)
+    b = nt.randn(n)
 
-    jit = tc.JITCompiler.instance()
+    print(f"novatorch {nt.__version__} JIT demo, {n:,} elements\n")
 
-    # Create test tensors
-    n = 1024 * 1024
-    x = tc.Tensor.randn([n])
-    b = tc.Tensor.ones([n]) * 0.5
+    # ---- correctness ----
+    fused = nt.jit.execute("relu(add(mul(x, y), b))", x=x, y=y, b=b)
+    eager = nt.relu(x * y + b)
+    diff = (fused - eager).abs().max().item()
+    print(f"max |jit - eager| = {diff:.3e}")
 
-    print("\n1. Fused relu(add(x, b))")
-    result1 = jit.execute("relu(add(x, b))", {"x": x, "b": b})
-    print(f"   Input  x: mean={x.mean().item():.4f}")
-    print(f"   Input  b: mean={b.mean().item():.4f}")
-    print(f"   Output:   mean={result1.mean().item():.4f}")
+    # ---- speed ----
+    kernel = nt.jit.compile("relu(add(mul(x, y), b))")
+    t_jit = timed(lambda: kernel(x=x, y=y, b=b))
+    t_eager = timed(lambda: nt.relu(x * y + b))
+    bytes_moved = 4 * n * 4  # 3 reads + 1 write
+    print(f"\neager  (3 kernels): {t_eager * 1e3:7.3f} ms  "
+          f"{bytes_moved / t_eager / 1e9:6.1f} GB/s")
+    print(f"fused  (1 kernel):  {t_jit * 1e3:7.3f} ms  "
+          f"{bytes_moved / t_jit / 1e9:6.1f} GB/s")
+    print(f"speedup: {t_eager / t_jit:.2f}x")
 
-    print("\n2. Fused gelu(mul(x, 2.0))")
-    result2 = jit.execute("gelu(mul(x, 2.0))", {"x": x})
-    print(f"   Output:   mean={result2.mean().item():.4f}")
+    # ---- a few more expressions ----
+    print("\nother expressions:")
+    for expr, reference in [
+        ("gelu(x)", lambda: nt.gelu(x)),
+        ("mul(sigmoid(x), y)", lambda: nt.sigmoid(x) * y),
+        ("add(mul(x, x), mul(y, y))", lambda: x * x + y * y),
+        ("max(x, y)", lambda: x.maximum(y)),
+    ]:
+        out = nt.jit.execute(expr, x=x, y=y)
+        err = (out - reference()).abs().max().item()
+        print(f"  {expr:<28} max error {err:.3e}")
 
-    print("\n3. Fused sigmoid(add(x, b))")
-    result3 = jit.execute("sigmoid(add(x, b))", {"x": x, "b": b})
-    print(f"   Output:   mean={result3.mean().item():.4f}")
-
-    print("\n4. Complex: relu(add(mul(x, 2.0), b))")
-    result4 = jit.execute("relu(add(mul(x, 2.0), b))", {"x": x, "b": b})
-    print(f"   Output:   mean={result4.mean().item():.4f}")
-
-    print("\nJIT compilation cache: kernels compiled and cached for reuse")
-    print("\nAll JIT kernels compiled and executed successfully!")
+    print("\nkernels are cached by expression text; the second call is a hash lookup.")
+    nt.jit.clear_cache()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -92,9 +92,11 @@ def get_gpu_metrics():
             except Exception:
                 sm_clock, mem_clock = 0, 0
 
+            raw_name = pynvml.nvmlDeviceGetName(h)
+            gpu_name = raw_name if isinstance(raw_name, str) else raw_name.decode()
             metrics.append({
                 "device_id":        i,
-                "name":             pynvml.nvmlDeviceGetName(h).decode(),
+                "name":             gpu_name,
                 "utilization_pct":  util.gpu,
                 "memory_used_mb":   mem.used // (1024 * 1024),
                 "memory_total_mb":  mem.total // (1024 * 1024),
@@ -105,19 +107,26 @@ def get_gpu_metrics():
                 "mem_clock_mhz":    mem_clock,
             })
     elif _HAS_TC and tc.cuda_available():
+        # No NVML: report what the CUDA runtime and the allocator know.
+        # Temperature, power and clocks need pynvml and stay at zero.
         for i in range(tc.num_gpus()):
+            props = tc.device_properties(i)
+            sample = tc.Profiler.instance().sample_gpu(i)
             stats = tc.cuda_memory_stats(i)
+            total = max(sample["total_vram"], 1)
             metrics.append({
                 "device_id":        i,
-                "name":             f"CUDA:{i}",
+                "name":             props["name"],
                 "utilization_pct":  0,
-                "memory_used_mb":   stats["current_bytes"] // (1024 * 1024),
-                "memory_total_mb":  0,
-                "memory_pct":       0,
+                "memory_used_mb":   sample["used_vram"] // (1024 * 1024),
+                "memory_total_mb":  total // (1024 * 1024),
+                "memory_pct":       100.0 * sample["used_vram"] / total,
                 "temperature_c":    0,
                 "power_w":          0,
                 "sm_clock_mhz":     0,
                 "mem_clock_mhz":    0,
+                "allocator_mb":     stats["current_bytes"] // (1024 * 1024),
+                "allocator_peak_mb": stats["peak_bytes"] // (1024 * 1024),
             })
     else:
         # Simulated metrics for demo
@@ -138,19 +147,24 @@ def get_gpu_metrics():
 
 
 def get_training_stats():
+    """Steps recorded with Profiler.record_step() plus per-kernel timings."""
     if _HAS_TC:
         try:
             prof = tc.Profiler.instance()
-            steps = prof.step_records()
-            kernels_json = prof.to_json()
-            return {
-                "steps": [{"loss": s.loss, "lr": s.lr, "throughput": s.throughput}
-                           for s in steps[-100:]],  # Last 100 steps
-                "kernels": json.loads(kernels_json).get("kernels", []),
-            }
+            steps = prof.step_records()          # list of dicts
+            payload = json.loads(prof.to_json())
+            if steps:
+                return {
+                    "steps": [
+                        {"loss": s["loss"], "lr": s["lr"], "throughput": s["throughput"]}
+                        for s in steps[-200:]
+                    ],
+                    "kernels": payload.get("kernels", []),
+                    "simulated": False,
+                }
         except Exception:
             pass
-    # Simulated training curve
+    # Nothing recorded yet: show a placeholder curve so the UI has something
     t = time.time()
     n_steps = int(t) % 200
     return {
@@ -159,6 +173,7 @@ def get_training_stats():
                    "throughput": 1000 + 200 * abs(0.5 - (i % 20) / 20)}
                   for i in range(n_steps)],
         "kernels": [],
+        "simulated": True,
     }
 
 # -----------------------------------------------------------------------

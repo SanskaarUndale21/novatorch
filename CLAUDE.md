@@ -1,106 +1,71 @@
-# NovaTorch - Claude Agent Context
+# novatorch - agent context
 
-This file helps Claude Code understand the NovaTorch codebase quickly when assisting contributors.
+The full agent guide lives in [AGENT.md](AGENT.md); this file points at it so
+tooling that looks for a project context file finds the same information.
 
 ## What this project is
 
-NovaTorch is a production-grade CUDA deep learning framework built from scratch in C++17/CUDA/Python. It provides:
+A CUDA deep learning framework built from scratch: tensor engine with strided
+views and broadcasting, reverse-mode autograd, hand-written CUDA kernels, an
+`nn` API, a transformer stack, an NVRTC kernel-fusion compiler, a profiler and a
+live GPU dashboard. C++17/CUDA backend, Python frontend, pybind11 in between.
 
-- A GPU tensor engine with automatic differentiation
-- Optimized CUDA kernels (matmul with Tensor Cores, FlashAttention-2, layernorm, etc.)
-- A full neural network API (similar surface area to PyTorch's `torch.nn`)
-- GPT/Transformer architecture
-- NVRTC-based JIT kernel compiler
-- Real-time GPU dashboard
-- Multi-GPU support via NCCL
-- Python bindings via pybind11
-
-## Architecture
+## Layout
 
 ```
-C++ layer (novatorch:: namespace)
-  core/tensor.cu          - Tensor class: storage, ops, device transfer
-  core/device.h           - Device abstraction (CPU/CUDA)
-  core/dtype.h            - DType enum (Float32/Float16/BFloat16/Int32/Int8/Bool)
-  cuda/memory_pool.h      - Caching allocator (like PyTorch's)
-  cuda/streams.h          - CUDA stream/event RAII wrappers
-  cuda/kernels/           - All CUDA kernels (.cuh headers)
-  autograd/node.h         - AutogradNode base class, Edge, AccumulateGrad
-  autograd/functions.h    - All backward function implementations
-  autograd/engine.cpp     - Topological sort + reverse-AD execution
-  nn/                     - Module, layers, activations, loss, optimizers
-  transformer/            - Attention, GPT
-  compiler/jit.h          - NVRTC JIT: parse expr -> PTX -> execute
-  profiler/profiler.h     - Kernel timing singleton
-  distributed/nccl_comm.h - Multi-GPU NCCL wrapper
-
-Python layer (novatorch package)
-  novatorch/__init__.py   - Public API, imports _novatorch_C extension
-  novatorch/nn/           - Pure-Python nn composites (ResidualBlock, etc.)
-  novatorch/optim/        - LR schedulers (Python-level)
-  novatorch/data/         - DataLoader, MNIST, CIFAR-10
-  novatorch/jit.py        - JIT convenience wrappers
-  novatorch/profiler.py   - Profiler context manager wrappers
-
-C bridge
-  bindings/python_bindings.cpp - pybind11 module (_novatorch_C)
+core/          tensor engine and differentiable ops
+autograd/      backward nodes and the execution engine
+cuda/          caching allocator, streams, and all kernels in cuda/kernels/
+nn/            Module, layers, losses, optimizers
+transformer/   attention and GPT
+compiler/      NVRTC JIT for fused elementwise expressions
+profiler/      kernel timing and training metrics
+distributed/   NCCL multi-GPU (Linux only)
+bindings/      pybind11 module _novatorch_C
+novatorch/     Python package
+tests/         C++ and Python test suites
+examples/      MNIST, GPT, benchmarks, JIT demo
+dashboard/     FastAPI + WebSocket GPU dashboard
+docs/          quickstart, API reference, architecture, building
 ```
 
-## Build system
+Every directory has a README explaining its files. Read the one next to the code
+you are about to change.
 
-CMake + pybind11 (auto-fetched). The pybind11 module target is `_novatorch_C` and outputs to `novatorch/`.
+## Build
 
 ```bash
-# Quick build
-pip install -e .
-
-# Manual
-cmake -B build -DCMAKE_BUILD_TYPE=Release
+pip install -e .                                    # or:
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 ```
 
-After any change to C++ or CUDA files, a rebuild is required.
+Any change to a `.cpp`, `.cu`, `.cuh` or `.h` file requires a rebuild before
+Python sees it.
+
+## Test
+
+```bash
+python tests/test_framework.py
+cmake --build build --config Release --target test_tensor && ./build/Release/test_tensor.exe
+```
+
+Both suites gradient-check every differentiable op against central differences
+and require the optimizers to actually converge.
 
 ## Key invariants
 
-- `Tensor` is a value type (shared_ptr internally). Ops return new Tensors.
-- Autograd: each op attaches an `AutogradNode` to the output. `backward()` does topo sort by `seq_nr` and calls `apply()` in reverse.
-- Memory allocator: freed blocks go to a free list keyed by size. `empty_cache()` releases all free blocks.
-- FlashAttention kernel: splits Q/K/V into tiles, online softmax. Never materializes N×N matrix.
-- JIT compiler: expression string -> AST -> inline CUDA -> NVRTC -> PTX -> cuLaunchKernel. Results cached by expr string.
+- Ops return new tensors and never mutate inputs; `*_` methods are in-place and
+  invisible to autograd.
+- Views share storage; `detail::materialize()` densifies when a kernel needs it.
+- Autograd is attached inside the op with `attach_grad_fn`, not in the layer.
+- Backward runs under `NoGradGuard`, so there is no double backward.
+- `dim = -1` on a reduction means "all dimensions".
+- float32 compute, int32 indices; unsupported dtypes must throw, not guess.
 
-## Coding conventions
+See [AGENT.md](AGENT.md) for the op/layer checklists, debugging notes and style
+rules.
 
-- C++: 4-space indent, snake_case, `#pragma once`
-- CUDA kernels: `__restrict__` on all pointers, grid-stride loops, profile with `TITAN_PROFILE(name)`
-- Python: PEP 8, no type annotations required
-- No external Python dependencies beyond `numpy`
+## Do not edit
 
-## Common tasks
-
-### Add a new CUDA kernel
-
-1. Add the kernel function to the appropriate `.cuh` in `cuda/kernels/`
-2. Add the host-side dispatch in `core/tensor.cu`
-3. Add a Tensor method in `core/tensor.h`
-4. Add a backward function in `autograd/functions.h`
-5. Expose in `bindings/python_bindings.cpp`
-6. Write a test in `tests/test_framework.py`
-
-### Add a new nn layer
-
-1. Add the C++ class in the appropriate `nn/layers/*.h`
-2. Bind it in `bindings/python_bindings.cpp`
-3. Re-export it in `novatorch/__init__.py` and `novatorch/nn/__init__.py`
-
-### Debug a CUDA error
-
-- Check `cuda/streams.h` for the `CUDA_CHECK` macro
-- Use `nt.synchronize()` before reading results
-- Enable profiler: `nt.Profiler.instance().enable()` then `print_report()`
-
-## Files NOT to edit manually
-
-- `build/` - generated by CMake
-- `novatorch/_novatorch_C.*.pyd` - compiled binary, rebuild with CMake
-- `novatorch/__pycache__/` - Python bytecode
+`build/`, `novatorch/_novatorch_C.*` (generated by CMake), `__pycache__/`.
